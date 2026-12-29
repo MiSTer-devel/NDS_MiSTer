@@ -1,0 +1,421 @@
+//============================================================================
+//
+//  This program is free software; you can redistribute it and/or modify it
+//  under the terms of the GNU General Public License as published by the Free
+//  Software Foundation; either version 2 of the License, or (at your option)
+//  any later version.
+//
+//  This program is distributed in the hope that it will be useful, but WITHOUT
+//  ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+//  more details.
+//
+//  You should have received a copy of the GNU General Public License along
+//  with this program; if not, write to the Free Software Foundation, Inc.,
+//  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+//============================================================================
+
+module emu
+(
+	`include "sys/emu_ports.vh"
+);
+
+`include "build_id.v"
+localparam CONF_STR = {
+	"NDS;SS20F00000:410000;",
+	"-;",
+	"FS1,NDS,Load Game,22800000;",
+	"-;",
+	"P1,Screens;",
+	"P1-;",
+	"P1O[2:1],Screen Mode,Side by Side,Stacked,Toggle,HDMI + Analog;",
+	"D2P1O[15],Sizes,Equal,Large & Small;",
+	"P1O[14],Primary Screen,Top,Bottom;",
+	"P1O[17:16],Rotation,None,Left,Right;",
+	"D2P1O[20:18],Gap,None,8 Pixels,16 Pixels,24 Pixels,48 Pixels;",
+	"P2,Audio & Video;",
+	"P2-;",
+	"P2O[122:121],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
+	"P2O[7],Scale,Normal,Integer;",
+	"P2O[6:4],Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	"P2-;",
+	"P2O[13:12],Stereo Mix,None,25%,50%,100%;",
+	"P3,Save States;",
+	"P3-;",
+	"P3O[9:8],Slot,1,2,3,4;",
+	"P3-;",
+	"d0P3R[10],Save State (Alt-F1);",
+	"d0P3R[11],Restore State (F1);",
+	"P4,GBA Slot;",
+	"P4-;",
+	"P4FC5,GBA,GBA Game,3E000000;",  // 5: other DS cores keep BIOS files as 2 to 4
+	"h1P4SC2,SAV,GBA Save;",
+	"P4-;",
+	"P4-,Picks count after a reset.;",
+	"P4-,No game: Rumble Pak.;",
+	"P5,System;",
+	"P5-;",
+	"P5O[3],Start-up,Game,DS Menu;",
+	"-;",
+	"R[0],Reset;",
+	"J1,A,B,X,Y,L,R,Select,Start,Touch,Swap Screen,Screen Mode,Alt;",
+	"jn,A,B,X,Y,L,R,Select,Start,R2,R3,L3,L2;",
+	"I,DS Menu needs boot0.rom boot1.rom,",
+	"DS Menu needs boot1.vhd,",
+	"State restored,",
+	"This slot is empty,",
+	"No save state possible now,",
+	"Game too large: trim the file,",
+	"GBA games do not run,",
+	"Encrypted game: needs boot1.rom;",
+	"v,1;",  // count up when options change their meaning: everyone's settings go back to the defaults
+	"V,v", `BUILD_DATE
+};
+
+///////////////////////   CLOCKS   ///////////////////////////////
+
+wire clk_sys, clk_2x, clk_sys_e, locked;
+pll pll
+(
+	.refclk(CLK_50M),
+	.rst(1'b0),
+	.outclk_0(clk_sys),
+	.outclk_1(clk_2x),
+	.outclk_2(clk_sys_e),
+	.locked(locked)
+);
+
+reg [1:0] rst_q = 2'b11;
+always @(posedge clk_sys) rst_q <= {rst_q[0], RESET | ~locked};
+wire rst = rst_q[1];
+
+///////////////////////   HPS   //////////////////////////////////
+
+wire [127:0] status;
+wire   [1:0] buttons;
+wire  [31:0] joystick_0;
+wire  [15:0] joystick_l_analog_0, joystick_r_analog_0;
+wire  [24:0] ps2_mouse;
+wire  [64:0] rtc;
+wire         ioctl_download, ioctl_wr;
+wire  [15:0] ioctl_index;
+wire  [26:0] ioctl_addr;
+wire  [15:0] ioctl_dout;
+wire         ioctl_wait;
+wire   [2:0] img_mounted, sd_ack;
+wire  [63:0] img_size;
+wire         img_readonly;
+wire  [31:0] sd_lba;
+wire   [2:0] sd_rd, sd_wr;
+wire   [5:0] sd_blk_cnt;
+wire  [15:0] sd_buff_din;
+wire  [12:0] sd_buff_addr;
+wire  [15:0] sd_buff_dout;
+wire         sd_buff_wr;
+wire         forced_scandoubler;
+wire  [21:0] gamma_bus;
+wire  [35:0] ext_bus;
+assign ext_bus[32] = 1'b0;
+assign ext_bus[15:0] = '0;
+
+// Images: 0 the game's save, 1 the DS's firmware, mounted by Main as boot1.vhd, 2 the GBA game's save
+// WIDE: 16 bits at a time, which halves the minutes an untrimmed 512 MiB game takes
+hps_io #(.CONF_STR(CONF_STR), .VDNUM(3), .WIDE(1)) hps_io
+(
+	.clk_sys(clk_sys),
+	.HPS_BUS(HPS_BUS),
+	.EXT_BUS(ext_bus),
+	.gamma_bus(gamma_bus),
+	.forced_scandoubler(forced_scandoubler),
+
+	.status(status),
+	.status_in('0),
+	.status_set(1'b0),
+	.status_menumask({13'd0, status[2], gba_have, have[3]}),  // 0: a game is loaded, 1: a GBA game too, 2: one screen each
+	.buttons(buttons),
+	.info_req(|notice),
+	.info({4'd0, notice}),
+	.video_rotated(1'b0),
+	.new_vmode(1'b0),
+	.RTC(rtc),
+
+	.joystick_0(joystick_0),
+	.joystick_l_analog_0(joystick_l_analog_0),
+	.joystick_r_analog_0(joystick_r_analog_0),
+	.joystick_0_rumble(rumble ? 16'h40FF : 16'h0000),  // mostly the small motor
+	.joystick_0_ffb('0),
+	.ps2_mouse(ps2_mouse),
+	.ps2_key(ps2_key),
+	.ps2_kbd_clk_in(1'b1),
+	.ps2_kbd_data_in(1'b1),
+	.ps2_kbd_led_status('0),
+	.ps2_kbd_led_use('0),
+	.ps2_mouse_clk_in(1'b1),
+	.ps2_mouse_data_in(1'b1),
+
+	.ioctl_download(ioctl_download),
+	.ioctl_index(ioctl_index),
+	.ioctl_wr(ioctl_wr),
+	.ioctl_addr(ioctl_addr),
+	.ioctl_dout(ioctl_dout),
+	.ioctl_wait(ioctl_wait),
+	.ioctl_upload_req(1'b0),
+	.ioctl_upload_index('0),
+	.ioctl_din('0),
+
+	.img_mounted(img_mounted),
+	.img_readonly(img_readonly),
+	.img_size(img_size),
+	.sd_lba('{sd_lba, sd_lba, sd_lba}),
+	.sd_blk_cnt('{sd_blk_cnt, 6'd0, 6'd0}),
+	.sd_rd(sd_rd),
+	.sd_wr(sd_wr),
+	.sd_ack(sd_ack),
+	.sd_buff_addr(sd_buff_addr),
+	.sd_buff_dout(sd_buff_dout),
+	.sd_buff_din('{sd_buff_din, sd_buff_din, sd_buff_din}),
+	.sd_buff_wr(sd_buff_wr)
+);
+
+///////////////////////   SAVE STATES   //////////////////////////
+
+// Menu, or F1 to F4 to restore a slot and Alt with them to save it
+wire [10:0] ps2_key;
+reg   [1:0] ss_slot, menu_slot;
+reg         ss_save, ss_restore, key_q, key_alt, menu_save, menu_restore;
+always @(posedge clk_sys) begin
+	key_q        <= ps2_key[10];
+	menu_slot    <= status[9:8];
+	menu_save    <= status[10];
+	menu_restore <= status[11];
+	ss_save      <= status[10] & ~menu_save;
+	ss_restore   <= status[11] & ~menu_restore;
+	if (menu_slot != status[9:8] || (status[10] & ~menu_save) || (status[11] & ~menu_restore)) ss_slot <= status[9:8];
+	if (key_q != ps2_key[10]) begin
+		if (ps2_key[7:0] == 8'h11) key_alt <= ps2_key[9];
+		if (ps2_key[9] && (ps2_key[7:0] == 8'h05 || ps2_key[7:0] == 8'h06 || ps2_key[7:0] == 8'h04 || ps2_key[7:0] == 8'h0C)) begin
+			ss_slot    <= ps2_key[7:0] == 8'h05 ? 2'd0 : ps2_key[7:0] == 8'h06 ? 2'd1 : ps2_key[7:0] == 8'h04 ? 2'd2 : 2'd3;
+			ss_save    <= key_alt;
+			ss_restore <= ~key_alt;
+		end
+	end
+end
+
+///////////////////////   THE DS   ///////////////////////////////
+
+wire [12:0] sd_a;
+wire  [1:0] sd_ba;
+wire        sd_ras_n, sd_cas_n, sd_we_n, sd_dq_oe;
+wire [15:0] sd_dq_o;
+reg  [15:0] sd_dq_i;
+wire        fb_on;
+wire  [9:0] one_w, one_h;
+wire  [5:0] gap = status[20:18] == 3'd4 ? 6'd48 : {1'b0, status[19:18], 3'd0};
+wire  [3:0] have;
+wire        gba_have, rumble;
+wire  [3:0] notice;
+wire        ce_pix, hs, vs, hb, vb;
+wire  [7:0] r, g, b;
+
+nds_system nds
+(
+	.clk(clk_sys),
+	.clk_2x(clk_2x),
+	.clk_sys_e(clk_sys_e),
+	.rst(rst),
+	.restart(status[0] | buttons[1]),
+
+	.set_toggle(status[2:1] == 2'd2),
+	.set_stack(status[2:1] == 2'd1),
+	.set_dual(status[2:1] == 2'd3),
+	.set_sizes(status[15]),
+	.set_turn(status[17:16]),
+	.set_gap(gap),
+	.set_lower(status[14]),
+	.set_menu(status[3]),
+	.ss_save(ss_save),
+	.ss_restore(ss_restore),
+	.ss_slot(ss_slot),
+	.joy(joystick_0),
+	.stick(joystick_r_analog_0),
+	.stick_pad(joystick_l_analog_0),
+	.mouse(ps2_mouse),
+	.rtc(rtc),
+
+	.ioctl_download(ioctl_download),
+	.ioctl_index(ioctl_index[7:0]),
+	.ioctl_wr(ioctl_wr),
+	.ioctl_addr(ioctl_addr),
+	.ioctl_dout(ioctl_dout),
+	.ioctl_wait(ioctl_wait),
+	.img_mounted(img_mounted),
+	.img_readonly(img_readonly),
+	.img_size(img_size),
+	.osd(OSD_STATUS),
+	.sd_lba(sd_lba),
+	.sd_rd(sd_rd),
+	.sd_wr(sd_wr),
+	.sd_blk_cnt(sd_blk_cnt),
+	.sd_ack(sd_ack),
+	.sd_buff_addr(sd_buff_addr[10:0]),
+	.sd_buff_dout(sd_buff_dout),
+	.sd_buff_din(sd_buff_din),
+	.sd_buff_wr(sd_buff_wr),
+
+	.sd_a(sd_a),
+	.sd_ba(sd_ba),
+	.sd_ras_n(sd_ras_n),
+	.sd_cas_n(sd_cas_n),
+	.sd_we_n(sd_we_n),
+	.sd_dq_o(sd_dq_o),
+	.sd_dq_oe(sd_dq_oe),
+	.sd_dq_i(sd_dq_i),
+
+	.DDRAM_BUSY(DDRAM_BUSY),
+	.DDRAM_BURSTCNT(DDRAM_BURSTCNT),
+	.DDRAM_ADDR(DDRAM_ADDR),
+	.DDRAM_DOUT(DDRAM_DOUT),
+	.DDRAM_DOUT_READY(DDRAM_DOUT_READY),
+	.DDRAM_RD(DDRAM_RD),
+	.DDRAM_DIN(DDRAM_DIN),
+	.DDRAM_BE(DDRAM_BE),
+	.DDRAM_WE(DDRAM_WE),
+
+	.ce_pixel(ce_pix),
+	.r(r),
+	.g(g),
+	.b(b),
+	.hs(hs),
+	.vs(vs),
+	.hb(hb),
+	.vb(vb),
+	.toggle(),
+	.fb_on(fb_on),
+	.fb_dark(FB_FORCE_BLANK),
+	.fb_base(FB_BASE),
+	.fb_w(FB_WIDTH),
+	.fb_h(FB_HEIGHT),
+	.fb_stride(FB_STRIDE),
+	.one_w(one_w),
+	.one_h(one_h),
+	.aud_l(AUDIO_L),
+	.aud_r(AUDIO_R),
+	.have(have),
+	.gba_have(gba_have),
+	.rumble(rumble),
+	.notice(notice)
+);
+assign DDRAM_CLK = clk_sys;
+
+///////////////////////   SDRAM PINS   ///////////////////////////
+
+assign {SDRAM_CKE, SDRAM_nCS} = 2'b10;
+assign SDRAM_A    = sd_a;
+assign SDRAM_BA   = sd_ba;
+assign SDRAM_nRAS = sd_ras_n;
+assign SDRAM_nCAS = sd_cas_n;
+assign SDRAM_nWE  = sd_we_n;
+assign {SDRAM_DQMH, SDRAM_DQML} = sd_a[12:11];
+assign SDRAM_DQ   = sd_dq_oe ? sd_dq_o : 16'hZZZZ;
+always @(posedge clk_2x) sd_dq_i <= SDRAM_DQ;
+
+// The chip's clock is ours upside down, so its edges fall in the middle of our signals.
+altddio_out #(
+	.extend_oe_disable("OFF"),
+	.intended_device_family("Cyclone V"),
+	.invert_output("OFF"),
+	.lpm_hint("UNUSED"),
+	.lpm_type("altddio_out"),
+	.oe_reg("UNREGISTERED"),
+	.power_up_high("OFF"),
+	.width(1)
+) sdram_clk
+(
+	.datain_h(1'b0),
+	.datain_l(1'b1),
+	.outclock(clk_2x),
+	.dataout(SDRAM_CLK),
+	.aclr(1'b0),
+	.aset(1'b0),
+	.oe(1'b1),
+	.outclocken(1'b1),
+	.sclr(1'b0),
+	.sset(1'b0)
+);
+
+///////////////////////   PICTURE, SOUND   ///////////////////////
+
+// The framework's HDMI and VGA clock switches only accept a PLL output here.
+assign CLK_VIDEO = clk_sys;
+wire [2:0] fx = status[6:4];
+assign VGA_SL = fx > 3'd1 ? 2'(fx - 1'd1) : 2'd0;
+video_mixer #(.LINE_LENGTH(512), .GAMMA(1)) video_mixer
+(
+	.CLK_VIDEO(CLK_VIDEO),
+	.CE_PIXEL(CE_PIXEL),
+	.ce_pix(ce_pix),
+	.scandoubler(|fx || forced_scandoubler),
+	.hq2x(fx == 3'd1),
+	.gamma_bus(gamma_bus),
+	.R(r),
+	.G(g),
+	.B(b),
+	.HSync(hs),
+	.VSync(vs),
+	.HBlank(hb),
+	.VBlank(vb),
+	.HDMI_FREEZE(1'b0),
+	.freeze_sync(),
+	.VGA_R(VGA_R),
+	.VGA_G(VGA_G),
+	.VGA_B(VGA_B),
+	.VGA_VS(VGA_VS),
+	.VGA_HS(VGA_HS),
+	.VGA_DE(VGA_DE)
+);
+
+// Stacked or turned screens, two sizes and a gap are a picture in DDR3 for HDMI (nds_layout). The analog output
+// always shows one screen, or both side by side.
+assign FB_EN     = fb_on;
+assign FB_FORMAT = 5'b00110;  // 32 bits: R, G, B, unused
+
+// Shape on HDMI: the DS's, whole multiples of its pixels, or the framework's
+wire [1:0] ar = status[122:121];
+wire [11:0] int_w, int_h;
+reg  vs_q;
+always @(posedge clk_sys) vs_q <= vs;
+nds_scale nds_scale
+(
+	.clk(clk_sys),
+	.frame(vs && !vs_q),
+	.one_w(one_w),
+	.one_h(one_h),
+	.hdmi_w(HDMI_WIDTH),
+	.hdmi_h(HDMI_HEIGHT),
+	.w(int_w),
+	.h(int_h)
+);
+wire integer_scale = status[7] && int_w != 12'd0;
+assign VIDEO_ARX = integer_scale ? {1'b1, int_w} : |ar ? 13'(ar - 1'd1) : {3'd0, one_w};
+assign VIDEO_ARY = integer_scale ? {1'b1, int_h} : |ar ? 13'd0 : {3'd0, one_h};
+assign {VGA_F1, VGA_SCALER, VGA_DISABLE} = '0;
+assign {HDMI_FREEZE, HDMI_BLACKOUT, HDMI_BOB_DEINT} = '0;
+assign AUDIO_S   = 1'b1;
+assign AUDIO_MIX = status[13:12];
+
+///////////////////////   NOT USED   /////////////////////////////
+
+assign LED_USER = ioctl_download | |sd_ack;
+assign {LED_POWER, LED_DISK, BUTTONS} = '0;
+assign {UART_RTS, UART_TXD, UART_DTR} = '0;
+assign USER_OUT = '1;
+assign ADC_BUS = 'z;
+assign {SD_SCK, SD_MOSI, SD_CS} = 'z;
+
+`ifdef MISTER_DUAL_SDRAM
+assign {SDRAM2_CLK, SDRAM2_A, SDRAM2_BA, SDRAM2_DQ,
+        SDRAM2_nCS, SDRAM2_nCAS, SDRAM2_nRAS, SDRAM2_nWE} = 'z;
+`endif
+
+endmodule

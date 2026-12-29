@@ -1,0 +1,144 @@
+// Buttons, screen modes and the touch cursor.
+//
+// While Alt is held, the pad does something else and the game does not see these buttons:
+//
+//   D-pad  moves the cursor      A  touches              X       closes the lid
+//                                B  blows                Y       Swap Screen
+//                                                        Select  Screen Mode
+//
+// The left stick is a second D-pad. The cursor lives on the DS's lower screen; the right stick and a mouse move
+// it too. The Touch button, a mouse button and Alt + A put the pen down. With the lower screen hidden there is
+// no cursor and no touch. A tap of Swap Screen stays; held, it shows the other screen until it is let go.
+// When the picture is turned, D-pad and cursor turn with it: up stays up for the player.
+module nds_controls (
+	input  logic        clk,
+	input  logic        rst,
+	input  logic        frame,       // one clock per frame
+	input  logic [31:0] joy,         // right left down up A B X Y L R Select Start, then the core's own:
+	                                 // Touch, Swap Screen, Screen Mode, Alt
+	input  logic [15:0] stick,       // right one: {Y, X}, signed, down and right are positive
+	input  logic [15:0] stick_pad,   // left one
+	input  logic [ 1:0] turn,        // the picture: 1 turned left, 2 right
+	input  logic [24:0] mouse,       // hps_io's ps2_mouse
+	input  logic        set_toggle,  // menu: toggle mode, else both screens
+	input  logic        set_sizes,   // menu: a large and a small screen, when both are shown
+	input  logic        set_lower,   // menu: the lower screen is the primary one
+	output logic        toggle,
+	output logic        lower,       // left, or shown in toggle mode, or the large one
+	output logic [11:0] keys,        // the DS's: A B Select Start Right Left Up Down R L X Y
+	output logic        lid,
+	output logic        blow,
+	output logic        pen,
+	output logic [ 7:0] cur_x,
+	output logic [ 7:0] cur_y,
+	output logic        cur_on
+);
+	// a button that went down with Alt stays away from the game until it is released
+	localparam logic [11:0] SHIFTED = 12'b0100_1111_1111;  // D-pad, A B X Y, Select
+	wire         alt = joy[15];
+	// the left stick as a D-pad, eight ways: a direction counts from a third of the way, and not if the other
+	// is more than twice as far
+	logic [ 7:0] ax, ay;
+	assign ax = stick_pad[7] ? ~stick_pad[7:0] : stick_pad[7:0];
+	assign ay = stick_pad[15] ? ~stick_pad[15:8] : stick_pad[15:8];
+	wire         go_x = ax > 8'd42 && {ax, 1'b0} >= {1'b0, ay}, go_y = ay > 8'd42 && {ay, 1'b0} >= {1'b0, ax};
+	logic [ 3:0] pad;  // up down left right, as the player sees them
+	always_ff @(posedge clk)
+		pad <= joy[3:0] | {go_y && stick_pad[15], go_y && !stick_pad[15], go_x && stick_pad[7], go_x && !stick_pad[7]};
+	logic [ 3:0] dir;  // the DS's
+	always_comb
+		case (turn)
+			2'd1:    dir = {pad[1], pad[0], pad[2], pad[3]};  // right is the DS's down, up its right
+			2'd2:    dir = {pad[0], pad[1], pad[3], pad[2]};  // right is its up, up its left
+			default: dir = pad;
+		endcase
+	wire  [11:0] btn = {joy[11:4], dir};
+	logic [11:0] taken;
+	wire  [11:0] game = btn & ~taken & (alt ? ~SHIFTED : 12'hFFF);
+	wire  [11:0] extra = alt ? btn & SHIFTED : 12'd0;
+	wire         p_swap = joy[13] || extra[7];
+	wire         p_mode = joy[14] || extra[10];
+	logic        swap_q, mode_q, flip_mode, flip_scr, set_t, set_s, set_l;
+	localparam logic [4:0] PEEK = 5'd20;  // frames, a third of a second: from here on it is held, not tapped
+	logic [ 4:0] held;
+	logic        swapped;                  // by the press that still lasts
+	wire         seen = !toggle || lower;  // the lower screen shows
+
+	assign toggle = set_toggle ^ flip_mode;
+	assign lower  = set_lower ^ ((toggle || set_sizes) && flip_scr);
+	assign lid    = extra[6];
+	assign blow   = extra[5];
+	assign keys   = {game[7], game[6], game[8], game[9], game[2], game[3], game[1], game[0], game[11], game[10], game[5], game[4]};
+
+	// ---- cursor: position in 1/16 pixel
+	logic [11:0] px, py;
+	logic        m_t, m_btn;
+	logic [ 7:0] show;  // frames the cursor stays without moving
+	function automatic logic [11:0] move(input logic [11:0] p, input logic signed [12:0] d, input logic [11:0] top);
+		logic signed [13:0] s;
+		s    = $signed({2'b00, p}) + 14'(d);
+		move = s < 0 ? 12'd0 : s > $signed({2'b00, top}) ? top : s[11:0];
+	endfunction
+	localparam logic [11:0] MAX_X = {8'd255, 4'd15}, MAX_Y = {8'd191, 4'd15};
+	// a stick's step per frame: nothing near the middle, then up to 7 pixels
+	function automatic logic signed [12:0] push(input logic signed [7:0] s);
+		push = s > 8'sd12 ? 13'(s - 8'sd12) : s < -8'sd12 ? 13'(s + 8'sd12) : 13'sd0;
+	endfunction
+	// movement across and down the picture, turned into the DS's
+	function automatic logic signed [12:0] on_x(input logic signed [12:0] a, input logic signed [12:0] d);
+		on_x = turn[0] ? -d : turn[1] ? d : a;
+	endfunction
+	function automatic logic signed [12:0] on_y(input logic signed [12:0] a, input logic signed [12:0] d);
+		on_y = turn[0] ? a : turn[1] ? -a : d;
+	endfunction
+	wire signed [12:0] rx = push(stick[7:0]), ry = push(stick[15:8]);
+	wire signed [12:0] sx = on_x(rx, ry) + (extra[0] ? 13'sd32 : 13'sd0) - (extra[1] ? 13'sd32 : 13'sd0);
+	wire signed [12:0] sy = on_y(rx, ry) + (extra[2] ? 13'sd32 : 13'sd0) - (extra[3] ? 13'sd32 : 13'sd0);
+	wire signed [12:0] ma = {{1{mouse[4]}}, mouse[15:8], 4'd0};
+	wire signed [12:0] md = -$signed({{1{mouse[5]}}, mouse[23:16], 4'd0});
+	wire signed [12:0] mx = on_x(ma, md), my = on_y(ma, md);
+	wire               touch = joy[12] || m_btn || extra[4];
+	assign cur_x  = px[11:4];
+	assign cur_y  = py[11:4];
+	assign cur_on = seen && show != 8'd0;
+	assign pen    = seen && touch;
+	always_ff @(posedge clk) begin
+		taken  <= btn & (taken | extra);
+		swap_q <= p_swap;
+		mode_q <= p_mode;
+		if (frame && held != PEEK) held <= held + 5'd1;
+		if (p_swap && !swap_q && (toggle || set_sizes)) begin
+			flip_scr <= !flip_scr;
+			swapped  <= 1'b1;
+			held     <= 5'd0;
+		end else if (!p_swap && swapped) begin
+			if (held == PEEK) flip_scr <= !flip_scr;
+			swapped <= 1'b0;
+		end
+		if (p_mode && !mode_q) {flip_mode, flip_scr, swapped} <= {!flip_mode, 2'b00};
+		// a change in the menu wins over the buttons
+		{set_t, set_s, set_l} <= {set_toggle, set_sizes, set_lower};
+		if ({set_t, set_s, set_l} != {set_toggle, set_sizes, set_lower}) {flip_mode, flip_scr, swapped} <= 3'b000;
+		m_t <= mouse[24];
+		if (frame) begin
+			px <= move(px, sx, MAX_X);
+			py <= move(py, sy, MAX_Y);
+			if (show != 8'd0) show <= show - 8'd1;
+			if (sx != 13'sd0 || sy != 13'sd0 || touch || alt) show <= 8'd180;
+		end else if (m_t != mouse[24]) begin
+			m_btn <= |mouse[1:0];  // a PlayStation touchpad clicks with the right button
+			px    <= move(px, mx, MAX_X);
+			py    <= move(py, my, MAX_Y);
+			show  <= 8'd180;
+		end
+		if (rst) begin
+			{flip_mode, flip_scr, m_btn} <= 3'd0;
+			{swapped, held}              <= 6'd0;
+			taken                        <= 12'd0;
+			px                                <= {8'd128, 4'd0};
+			py                                <= {8'd96, 4'd0};
+			show                              <= 8'd0;
+			m_t                               <= mouse[24];
+		end
+	end
+endmodule
