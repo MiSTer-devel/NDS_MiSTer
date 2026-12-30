@@ -68,6 +68,7 @@ module nds_cart #(
 	// save memory, word address within it: request held until ack, read data with it
 	output logic        sv_req,
 	output wire         sv_we,
+	output logic        sv_fill,    // the card is filling a blank chip
 	output logic [22:2] sv_addr,
 	output wire  [ 3:0] sv_be,
 	output wire  [31:0] sv_wdata,
@@ -564,6 +565,7 @@ module nds_cart #(
 
 			so_v    <= 1'b0;
 			sv_req  <= 1'b0;
+			sv_fill <= 1'b0;
 			er_k    <= 2'd0;
 			st_q    <= 3'd0;
 			sb_go   <= 1'b0;
@@ -596,10 +598,12 @@ module nds_cart #(
 			end else if (so_v) begin
 				sv_req  <= 1'b1;
 				sv_er   <= 1'b0;
+				sv_fill <= 1'b0;
 				sv_addr <= sp_a[22:2] & sz_w;
 			end else if (er_k != 2'd0 && !sb_so) begin
 				sv_req  <= 1'b1;
 				sv_er   <= 1'b1;
+				sv_fill <= er_k == 2'd3;  // er_k ends before the last word is taken
 				sv_addr <= er_a;
 				er_a    <= er_a1 & sz_w;
 				if (er_last) er_k <= 2'd0;

@@ -35,9 +35,9 @@ module nds_images #(
 	input  logic [15:0] sd_buff_dout,
 	output logic [15:0] sd_buff_din,
 	input  logic        sd_buff_wr,
-	// the DS wrote a byte or word of a file: its block. save_byte: written by the game, not filled in
+	// the DS wrote a byte or word of a file: its block. save_fill: the card filling a blank chip
 	input  logic        save_mark,
-	input  logic        save_byte,
+	input  logic        save_fill,
 	input  logic [10:0] save_block,
 	input  logic        gba_mark,   // never together with save_mark; its block is in save_block too
 	input  logic        fw_mark,
@@ -160,7 +160,7 @@ module nds_images #(
 		else if (!sm_q) fm_q <= 1'b0;
 		if (nand_mark) {nm_q, nm_a} <= {1'b1, nand_piece};
 		else if (!sm_q && !fm_q) nm_q <= 1'b0;
-		if (nand_base != '0 ? nand_mark : save_mark && save_byte) dirty[0] <= can[0];
+		if (nand_base != '0 ? nand_mark : save_mark && !save_fill) dirty[0] <= can[0];
 		if (fw_mark) dirty[1] <= can[1];
 		if (gba_mark) dirty[2] <= can[2];
 		if (save_mark || gba_mark || fw_mark || nand_mark) quiet <= '0;

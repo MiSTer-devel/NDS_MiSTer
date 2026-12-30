@@ -19,7 +19,7 @@ module nds_top #(
 	input  logic  rst,        // active high
 	input  logic  rst_3d,     // reset of the 3D engine
 	input  logic  go,         // the boot image can be read
-	// The loaded game and its saves. All are static before the CPUs start, except sv_wr and save_type.
+	// The loaded game and its saves. All are static before the CPUs start, except sv_wr, sv_fill and save_type.
 	input  logic [31:0] rom_size,   // bytes of the game card's chip, a power of two
 	input  logic [31:0] rom_end,    // ... of the game's file in it
 	input  logic        fw_half,    // the firmware image is 128 KiB, mirrored over the 256 KiB flash
@@ -28,6 +28,7 @@ module nds_top #(
 	input  logic [20:0] sv_loaded,  // bytes of the save file already in save memory
 	input  logic        sv_new,     // one clock, in reset: another game's save memory
 	output logic        sv_wr,      // one clock per word written to save memory
+	output logic        sv_fill,    // the card is filling a blank chip
 	output logic [ 2:0] save_type,  // 0 none, 1-4 EEPROM, 5-7 FLASH (nds_cart)
 	input  logic [26:17] nand_base, // the card is NAND flash (nds_nand): where its save starts; 0: it is not
 	// The card's save chip is 8 MiB of FLASH. Its memory is outside, filled before the start: a word, held until
@@ -1264,6 +1265,7 @@ module nds_top #(
 		.cr_rdata,
 		.sv_req    (k_sv_req),
 		.sv_we     (k_sv_we),
+		.sv_fill,
 		.sv_addr   (k_sv_addr),
 		.sv_be     (k_sv_be),
 		.sv_wdata  (k_sv_wdata),
