@@ -7,7 +7,7 @@
 //   0x20800000  three pictures for HDMI (nds_layout)
 //   0x20F00000  save states, 4 slots (nds_states)
 //   0x22800000  game card (cr_*), written there by Main itself; or by nds_system, if the file is too long for that
-//   0x3D000000  the save of a card with NAND, 16 MiB (cr_* with bit 30, im_* with im_nand)
+//   0x3D000000  the save of a card with NAND, 16 MiB (cr_* with bit 30, im_* with im_nand), or of an 8 MiB chip (fs_*)
 //   0x3E000000  the GBA slot's game, up to 32 MiB (cr_* from 0x20000000 up), written like the card
 //
 // Reads are asked for one after another and come back in that order; a queue remembers whose they are.
@@ -76,6 +76,14 @@ module nds_ddr3 (
 	input  logic [31:0] wl_wdata,
 	output logic        wl_ack,
 	output logic [31:0] wl_rdata,
+	// the save chip of 8 MiB, at the place of a NAND save: as the mailbox
+	input  logic        fs_req,
+	input  logic        fs_we,
+	input  logic [23:2] fs_addr,
+	input  logic [ 3:0] fs_be,
+	input  logic [31:0] fs_wdata,
+	output logic        fs_ack,
+	output logic [31:0] fs_rdata,
 	// pictures: 8 bytes, or 16 times 8 in a row
 	input  logic        fb_req,
 	input  logic        fb_burst,
@@ -102,7 +110,8 @@ module nds_ddr3 (
 		T_FW,
 		T_IMG,
 		T_SS,
-		T_WIFI
+		T_WIFI,
+		T_SAVE
 	} client_t;
 
 	// ---------------------------------------------------------------- ring writes: even and odd words apart
@@ -145,8 +154,8 @@ module nds_ddr3 (
 	// ---------------------------------------------------------------- commands
 	logic [3:0] w_left;  // beats of the write burst still to send
 	enum logic [1:0] {W_RING, W_PIC, W_NONE} w_who;  // whose; W_NONE: the ring was reset, the burst must still end
-	logic       fw_took, cr_took, rg_took, im_took, ss_took, wl_took;  // the request still shows in the clock of its answer
-	logic       fw_busy, im_busy, wl_busy;  // a read is on its way
+	logic       fw_took, cr_took, rg_took, im_took, ss_took, wl_took, fs_took;  // the request still shows in the clock of its answer
+	logic       fw_busy, im_busy, wl_busy, fs_busy;  // a read is on its way
 	logic [2:0] t_n = 3'd0;  // reads on their way
 	wire        free = !((DDRAM_RD || DDRAM_WE) && DDRAM_BUSY);
 	wire        can_rd = t_n < 3'd6;
@@ -156,6 +165,7 @@ module nds_ddr3 (
 	wire        im_r = im_req && !im_took && !im_busy && (im_we || can_rd);
 	wire        ss_r = ss_req && !ss_took && (ss_we || can_rd);
 	wire        wl_r = wl_req && !wl_took && !wl_busy && (wl_we || can_rd);
+	wire        fs_r = fs_req && !fs_took && !fs_busy && (fs_we || can_rd);
 	wire        idle = free && w_left == 4'd0 && !rst;
 	wire        go_w = idle && q_n >= 7'd8 && (q_n >= 7'd48 && !(rg_r && rg_hurry) || !(rg_r || cr_r || fw_r || im_r || ss_r));
 	wire        go_rg = idle && !go_w && rg_r;
@@ -166,7 +176,8 @@ module nds_ddr3 (
 	wire        go_im = rest && !fw_r && im_r;
 	wire        go_ss = rest && !fw_r && !im_r && ss_r;
 	wire        go_wl = rest && !fw_r && !im_r && !ss_r && wl_r;
-	wire        rd_go = (go_wl && !wl_we) || (go_ss && !ss_we) || go_rg || (go_cr && !cr_we) || (go_fw && !fw_we) || (go_im && !im_we);
+	wire        go_fs = rest && !fw_r && !im_r && !ss_r && !wl_r && fs_r;
+	wire        rd_go = (go_fs && !fs_we) || (go_wl && !wl_we) || (go_ss && !ss_we) || go_rg || (go_cr && !cr_we) || (go_fw && !fw_we) || (go_im && !im_we);
 	wire        beat_go = free && w_left != 4'd0;
 	assign q_pop = go_w || (beat_go && w_who == W_RING);
 	assign fb_next = go_fb || (beat_go && w_who == W_PIC);
@@ -179,6 +190,7 @@ module nds_ddr3 (
 		im_took <= go_im && im_we;
 		ss_took <= go_ss;
 		wl_took <= go_wl && wl_we;
+		fs_took <= go_fs && fs_we;
 		if (q_push) q_wp <= q_wp + 7'd1;
 		if (q_pop) begin
 			q_rp     <= q_rp + 7'd2;
@@ -242,6 +254,14 @@ module nds_ddr3 (
 			DDRAM_BE       <= wl_addr[2] ? {wl_be, 4'd0} : {4'd0, wl_be};
 			wl_busy        <= !wl_we;
 		end
+		if (go_fs) begin
+			DDRAM_ADDR     <= NAND + {8'd0, fs_addr[23:3]};
+			DDRAM_BURSTCNT <= 8'd1;
+			DDRAM_WE       <= fs_we;
+			DDRAM_DIN      <= {2{fs_wdata}};
+			DDRAM_BE       <= fs_addr[2] ? {fs_be, 4'd0} : {4'd0, fs_be};
+			fs_busy        <= !fs_we;
+		end
 		if (go_im) begin
 			DDRAM_ADDR     <= im_nand ? NAND + {8'd0, im_addr[23:3]} : OURS + {13'd0, 1'b1, im_addr[17:3]};
 			DDRAM_BURSTCNT <= 8'd1;
@@ -253,6 +273,7 @@ module nds_ddr3 (
 		if (fw_ack) fw_busy <= 1'b0;
 		if (im_ack) im_busy <= 1'b0;
 		if (wl_ack) wl_busy <= 1'b0;
+		if (fs_ack) fs_busy <= 1'b0;
 		if (rst_im) im_busy <= 1'b0;
 		if (rst) begin
 			// (what the port has begun goes on: reads still arrive, a burst is written to its end)
@@ -266,6 +287,8 @@ module nds_ddr3 (
 			fw_busy  <= 1'b0;
 			wl_took  <= 1'b0;
 			wl_busy  <= 1'b0;
+			fs_took  <= 1'b0;
+			fs_busy  <= 1'b0;
 		end
 	end
 
@@ -297,7 +320,7 @@ module nds_ddr3 (
 		.rdata(beat)
 	);
 	logic [31:0] rdata;
-	logic        fw_v, im_v, wl_v;
+	logic        fw_v, im_v, wl_v, fs_v;
 	always_ff @(posedge clk) begin
 		rg_rvalid <= have && t.who == T_RING && !t.dead && !rst;
 		cr_rvalid <= have && t.who == T_CARD && !t.dead && !rst;
@@ -305,6 +328,7 @@ module nds_ddr3 (
 		im_v      <= have && t.who == T_IMG && !rst_im;
 		ss_rvalid <= have && t.who == T_SS && !t.dead && !rst;
 		wl_v      <= have && t.who == T_WIFI && !t.dead && !rst;
+		fs_v      <= have && t.who == T_SAVE && !t.dead && !rst;
 		rdata     <= (t.who == T_RING || t.who == T_CARD || |t.words ? word[0] : t.high) ? beat[63:32] : beat[31:0];
 		if (DDRAM_DOUT_READY) b_wp <= b_wp + 5'd1;
 		if (have) begin
@@ -315,17 +339,18 @@ module nds_ddr3 (
 		if (rst) for (int i = 0; i < 8; i++) tags[i].dead <= 1'b1;
 		if (rd_go) begin
 			tags[t_wp] <= '{
-				who: go_rg ? T_RING : go_cr ? T_CARD : go_fw ? T_FW : go_im ? T_IMG : go_ss ? T_SS : T_WIFI,
+				who: go_rg ? T_RING : go_cr ? T_CARD : go_fw ? T_FW : go_im ? T_IMG : go_ss ? T_SS : go_wl ? T_WIFI : T_SAVE,
 				words: go_rg ? 3'd7 : go_cr ? 3'd3 : go_ss ? ss_n : 3'd0,
-				high: go_fw ? fw_addr[2] : go_im ? im_addr[2] : go_ss ? ss_addr[2] : wl_addr[2],
+				high: go_fw ? fw_addr[2] : go_im ? im_addr[2] : go_ss ? ss_addr[2] : go_wl ? wl_addr[2] : fs_addr[2],
 				dead: 1'b0
 			};
 			t_wp <= t_wp + 3'd1;
 		end
 		t_n <= t_n + 3'(rd_go) - 3'(have && last);
 	end
-	assign rg_rdata = rdata, cr_rdata = rdata, fw_rdata = rdata, im_rdata = rdata, ss_rdata = rdata, wl_rdata = rdata;
+	assign rg_rdata = rdata, cr_rdata = rdata, fw_rdata = rdata, im_rdata = rdata, ss_rdata = rdata, wl_rdata = rdata, fs_rdata = rdata;
 	assign fw_ack = fw_v || fw_took;
 	assign im_ack = im_v || im_took;
 	assign wl_ack = wl_v || wl_took;
+	assign fs_ack = fs_v || fs_took;
 endmodule

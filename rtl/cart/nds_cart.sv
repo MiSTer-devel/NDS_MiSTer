@@ -14,7 +14,7 @@
 // Two words wait for the CPU or DMA; then the card's clock stops until one is taken. A word that DDR3 brings
 // late does not stop it. Nobody waits for the card's clock in the boot program (`raw`), nor while a save state is
 // due (`hurry`): the state needs a moment without a transfer.
-// The save chip is EEPROM (512 B to 128 KiB) or FLASH, with its memory outside (sv_*). FLASH erases fill
+// The save chip is EEPROM (512 B to 128 KiB) or FLASH (to 1 MiB, or 8), with its memory outside (sv_*). FLASH erases fill
 // with 0xFF and page program ANDs, as the chips do; an erase runs in the background with the status busy
 // bit set.
 // With `key1` the card starts before data mode, as a real one, and nds_key1 answers its commands.
@@ -34,6 +34,7 @@ module nds_cart #(
 	input  logic [26:17] nand_base, // NAND flash: where its save starts; 0: none
 	output wire         nand_save,  // the card is on its save's side
 	input  logic [ 2:0] save_type,  // 0 none, 1-4 EEPROM, 5-7 FLASH
+	input  logic        flash8,     // type 7 is 8 MiB instead of 1, and its memory is already filled
 	input  logic [20:0] sv_loaded,  // bytes of the save file already in save memory
 	input  logic        sv_new,     // save memory is another game's: fill it again
 	input  logic [31:0] rom_size,   // bytes of the chip, a power of two from 128 KiB
@@ -67,7 +68,7 @@ module nds_cart #(
 	// save memory, word address within it: request held until ack, read data with it
 	output logic        sv_req,
 	output wire         sv_we,
-	output logic [19:2] sv_addr,
+	output logic [22:2] sv_addr,
 	output wire  [ 3:0] sv_be,
 	output wire  [31:0] sv_wdata,
 	input  logic        sv_ack,
@@ -137,8 +138,7 @@ module nds_cart #(
 	wire         sp_c3 = sp_c == 4'd5 || sp_c == 4'd6;  // bit 3 of 0A/0B
 	logic [ 3:0] sp_st;  // status: [3:2] write protect, [1] write enable
 	logic        sp_wr;  // the command has written or erased: its end clears the write enable
-	logic [19:0] sp_a;  // address of the command
-	logic        sp_over;  // ... has left these 20 bits
+	logic [22:0] sp_a;  // address of the command
 	logic [ 7:0] pf;  // the byte a read returns next
 	// A SPIDATA write is handled in two clocks, for timing: the write sets busy, the next clock (sb_go)
 	// answers the byte at position sb_p
@@ -174,11 +174,10 @@ module nds_cart #(
 	// The save address and erase address plus one, the last ROM page and the page compare share DSP blocks
 	logic [18:0] sa_s;
 
-	wire  [19:0] sp_a1 = {sp_a[19:18] + {1'b0, sa_s[18]}, sa_s[17:0]};
-	wire         sp_a1_over = sp_over || (&sp_a[19:18] && sa_s[18]);
+	wire  [22:0] sp_a1 = {sp_a[22:18] + 5'(sa_s[18]), sa_s[17:0]};
 
-	logic [17:0] er_a;  // erase: next word
-	logic [18:0] er_a1;
+	logic [20:0] er_a;  // erase: next word
+	wire  [20:0] er_a1;
 	wire [17:0] sa_l, er_l;
 	nds_dsp_add2 #(
 		.W1(17)
@@ -191,61 +190,58 @@ module nds_cart #(
 		.s1(sa_l)
 	);
 	assign sa_s  = {sp_a[17] && sa_l[17], sp_a[17] ^ sa_l[17], sa_l[16:0]};
-	assign er_a1 = {er_a[17] && er_l[17], er_a[17] ^ er_l[17], er_l[16:0]};
+	assign er_a1 = {er_a[20:17] + 4'(er_l[17]), er_l[16:0]};
 	logic [1:0] er_k;  // erase: 0 none, 1 page, 2 sector, 3 chip
 	logic [2:0] st_q;  // save type the memory was blanked for
-	logic [19:0] sv_mask;
-	wire [17:0] sz_w = sv_mask[19:2];
+	logic [22:0] sv_mask;
+	wire [20:0] sz_w = sv_mask[22:2];
 	logic sv_full = 1'b0;  // the save memory has been filled; kept through reset
 	wire [18:0] sv_lw = sv_loaded[20:2];  // loaded words
 	wire er_last =  // the erase's last word
-	&(er_a | ~(er_k == 2'd1 ? 18'h3F : er_k == 2'd2 ? 18'h3FFF : sz_w));
+	&(er_a | ~(er_k == 2'd1 ? 21'h3F : er_k == 2'd2 ? 21'h3FFF : sz_w));
 	wire [2:0] sv_type = nand_base != '0 ? 3'd0 : save_type;
-	// A small chip starts again at 0 past its end. The largest type also stands for 8 MiB chips (Art Academy),
-	// with memory for the first MiB: past it nothing is written and reads give FFh.
-	wire sp_none = sv_type == 3'd7 && sp_over;
 	always_comb begin
 		// sv_kind: 0 none, 1 512 B EEPROM, 2 EEPROM, 3 FLASH. sv_ab: address bytes.
 		case (sv_type)
 			3'd1: begin
 				sv_kind = 2'd1;
 				sv_ab   = 3'd1;
-				sv_mask = 20'h001FF;
+				sv_mask = 23'h0001FF;
 			end
 			3'd2: begin
 				sv_kind = 2'd2;
 				sv_ab   = 3'd2;
-				sv_mask = 20'h01FFF;
+				sv_mask = 23'h001FFF;
 			end
 			3'd3: begin
 				sv_kind = 2'd2;
 				sv_ab   = 3'd2;
-				sv_mask = 20'h0FFFF;
+				sv_mask = 23'h00FFFF;
 			end
 			3'd4: begin
 				sv_kind = 2'd2;
 				sv_ab   = 3'd3;
-				sv_mask = 20'h1FFFF;
+				sv_mask = 23'h01FFFF;
 			end
 			3'd5: begin
 				sv_kind = 2'd3;
 				sv_ab   = 3'd3;
-				sv_mask = 20'h3FFFF;
+				sv_mask = 23'h03FFFF;
 			end
 			3'd6: begin
 				sv_kind = 2'd3;
 				sv_ab   = 3'd3;
-				sv_mask = 20'h7FFFF;
+				sv_mask = 23'h07FFFF;
 			end
 			3'd7: begin
 				sv_kind = 2'd3;
 				sv_ab   = 3'd3;
-				sv_mask = 20'hFFFFF;
+				sv_mask = {{3{flash8}}, 20'hFFFFF};
 			end
 			default: begin
 				sv_kind = 2'd0;
 				sv_ab   = 3'd0;
-				sv_mask = 20'h0;
+				sv_mask = 23'h0;
 			end
 		endcase
 	end
@@ -564,8 +560,7 @@ module nds_cart #(
 			sp_c    <= 4'd0;
 			ir_z    <= 1'b1;
 			ir_8    <= 1'b0;
-			sp_a    <= 20'd0;
-			sp_over <= 1'b0;
+			sp_a    <= 23'd0;
 
 			so_v    <= 1'b0;
 			sv_req  <= 1'b0;
@@ -587,27 +582,26 @@ module nds_cart #(
 						logic [7:0] b;
 						b = sv_rdata[sp_a[1:0]*8+:8];
 						if (so_op == O_RD) begin
-							pf   <= sp_none ? 8'hFF : b;
+							pf   <= b;
 							so_v <= 1'b0;
 						end else if (so_op == O_PRG) begin
 							so_op <= O_WR;
 							so_d  <= so_d & b;
 						end else begin
-							so_v    <= 1'b0;
-							sp_a    <= sp_a1;
-							sp_over <= sp_a1_over;
+							so_v <= 1'b0;
+							sp_a <= sp_a1;
 						end
 					end
 				end
 			end else if (so_v) begin
 				sv_req  <= 1'b1;
 				sv_er   <= 1'b0;
-				sv_addr <= sp_a[19:2] & sz_w;
+				sv_addr <= sp_a[22:2] & sz_w;
 			end else if (er_k != 2'd0 && !sb_so) begin
 				sv_req  <= 1'b1;
 				sv_er   <= 1'b1;
 				sv_addr <= er_a;
-				er_a    <= er_a1[17:0] & sz_w;
+				er_a    <= er_a1 & sz_w;
 				if (er_last) er_k <= 2'd0;
 			end
 			// A new save type: the memory past the loaded save file is filled with 0xFF, so a short file is
@@ -616,9 +610,9 @@ module nds_cart #(
 			if (sv_type != st_q) begin
 				st_q <= sv_type;
 				if (sv_type != 3'd0) begin
-					if ((|(sv_lw & ~{1'b0, sz_w})) || sv_full) er_k <= 2'd0;
+					if (flash8 || (|(sv_lw & ~sz_w[18:0])) || sv_full) er_k <= 2'd0;
 					else begin
-						er_a <= sv_lw[17:0];
+						er_a <= {3'd0, sv_lw[17:0]};
 						er_k <= 2'd3;
 					end
 				end
@@ -637,7 +631,7 @@ module nds_cart #(
 			if (sb_go) begin
 				logic [7:0] v, r;
 				logic [3:0] p, sq;
-				logic [19:0] a;
+				logic [22:0] a;
 				logic        pass;
 				v    = sb_v;
 				p    = sb_p;
@@ -669,9 +663,8 @@ module nds_cart #(
 							sp_st[1] <= 1'b1;
 							r = 8'h00;
 						end else begin
-							sp_c    <= spc_of(v);
-							sp_a    <= 20'd0;
-							sp_over <= 1'b0;
+							sp_c <= spc_of(v);
+							sp_a <= 23'd0;
 						end
 					end else begin
 						logic adr, rdc, wrc;
@@ -691,19 +684,17 @@ module nds_cart #(
 								 (sv_kind == 2'd3 && (sp_c == 4'd8 || sp_c == 4'd9 || sp_c == 4'd6))) begin
 							r = 8'h00;
 							if (adr) begin
-								a = (sv_kind == 2'd1) ? {11'd0, sp_c3, v} : {sp_a[11:0], v};
+								a = (sv_kind == 2'd1) ? {14'd0, sp_c3, v} : {sp_a[14:0], v};
 								sp_a <= a;
-								if (sq == 4'd1) sp_over <= v[7:4] != 4'd0;
 							end else if (!(sv_kind == 2'd3 && sp_c == 4'd6 && sq == 4'd4))
 								if (rdc) begin
 									r = pf;
 									a = sp_a1;
 									sp_a <= a;
-									sp_over <= sp_a1_over;
 								end else if (wrc) begin
 									if (sp_st[1]) begin
 										sp_wr <= 1'b1;
-										so_v  <= !sp_none;
+										so_v  <= 1'b1;
 										so_op <= (sv_kind == 2'd3 && sp_c == 4'd2) ? O_PRG : O_WR;
 										so_d  <= v;
 									end
@@ -715,10 +706,9 @@ module nds_cart #(
 							end
 							// erase the 64 KiB sector (D8) or 256-byte page (DB) holding the address
 							if (sq == 4'd3 && sp_st[1] && (sp_c == 4'd8 || sp_c == 4'd9)) begin
-								if (!sp_none) begin
-									er_a <= {sp_a[11:0], v[7:2]} & sz_w;
-									er_k <= sp_c == 4'd8 ? 2'd2 : 2'd1;
-								end
+								er_a <= (sp_c == 4'd8 ? {sp_a[14:8], 14'd0} : {sp_a[14:0], 6'd0}) & sz_w;
+
+								er_k  <= sp_c == 4'd8 ? 2'd2 : 2'd1;
 								sp_wr <= 1'b1;
 							end
 						end else r = 8'hFF;

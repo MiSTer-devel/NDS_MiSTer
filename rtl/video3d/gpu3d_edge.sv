@@ -700,7 +700,8 @@ module gpu3d_edge #(
 						end else xs <= X_Z;
 					end
 				end
-				// Z along Y. Z-buffer: left Z plus the difference times the 17-bit linear factor, >> 17 (DS)
+				// Z along Y. DS, Z-buffer: whole steps from the upper vertex, the difference times 2^17 / ylen, >> 17
+				// and without the lowest 3 bits
 				X_Z:
 				if (STAGE != 1) begin
 					logic [23:0] z0, z1, dz;
@@ -709,7 +710,7 @@ module gpu3d_edge #(
 					z1 = v_z(vb);
 					if (STAGE2_PRE_SUB) begin
 						m_a    <= 27'(z1);
-						m_b    <= 27'({z1 < z0 && lf[17] && (|lf[16:0]), lf});
+						m_b    <= 27'(r26 >> 9);
 						c_base <= 25'(z0);
 					end else begin
 						dz = (z0 < z1) ? z1 - z0 : z0 - z1;
@@ -726,17 +727,27 @@ module gpu3d_edge #(
 						xs <= X_YF;
 					end else xs <= X_Z3;
 				end
-				// (X_Z1 and X_Z2 are unused)
-				X_Z1:    ;
-				X_Z2:    ;
+				X_Z1:    xs <= X_Z2;
+				X_Z2:
+				if (STAGE != 1) begin
+					z  <= v_z(va) + {m_pr[20:0], 3'd0};
+					xs <= X_YF;
+				end
 				X_Z3:
 				if (STAGE != 1) begin
 					if (!mw) mw <= 1'b1;
 					else begin
 						mw <= 1'b0;
-						if (STAGE2_PRE_SUB) z <= c_base[23:0] + m_pr[40:17];
-						else z <= 24'((v_z(va) < v_z(vb) ? v_z(va) : v_z(vb)) + 24'(m_pr >> 17));
-						xs <= X_YF;
+						if (STAGE2_PRE_SUB) begin
+							// the step / 8, cut toward 0, times the lines
+							m_a    <= 27'($signed(m_pr[44:20]) + $signed({1'b0, m_pr[44] && (|m_pr[19:0])}));
+							m_b    <= 27'(ix);
+							c_base <= '0;
+							xs     <= X_Z1;
+						end else begin
+							z  <= 24'((v_z(va) < v_z(vb) ? v_z(va) : v_z(vb)) + 24'(m_pr >> 17));
+							xs <= X_YF;
+						end
 					end
 				end
 				X_YF:

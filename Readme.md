@@ -19,7 +19,7 @@ There is an open source BIOS integrated so no BIOS files are required unless you
 Games should be decrypted ROMs.
 
 
-Games up to 472 MB load directly. For now, **Trim 512 MB files first**, such as Pokémon Black 2 and White 2 until there's a Main update.
+Games up to 472 MB load directly. Full 512 MB files, such as Pokémon Black 2 and White 2, take about five minutes; a trimmed copy loads at once.
 
 ## Screens
 
@@ -29,13 +29,13 @@ Games up to 472 MB load directly. For now, **Trim 512 MB files first**, such as 
 | Sizes | Equal, or Large & Small |
 | Primary Screen | the one that is left, shown, large, or on HDMI |
 | Rotation | None, Left, Right: for games played with the DS held like a book. D-pad and cursor turn too |
-| Gap | None, or 8 to 48 pixels between the screens |
+| Gap | None, or 8 to 96 pixels between the screens |
 
 On a CRT use Toggle: one screen fills the picture in its right shape. With a second display on HDMI, HDMI + Analog gives each its own screen. Side by Side fits both on the CRT, but narrow. The other layouts, rotation and the gap exist only on HDMI, or on analog video with `vga_scaler=1`; otherwise the analog output shows Side by Side.
 
 ## Controls
 
-The DS's buttons are mapped as usual, and the left stick is a second D-pad. The touchscreen has a cursor: move it with the right stick or a mouse, and touch with a mouse button or the Touch button.
+The DS's buttons are mapped as usual, and the left stick is a second D-pad. The touchscreen has a cursor: move it with the right stick or a mouse, and touch with a mouse button or the Touch button. With *Return to Center* on the Touch page the cursor follows the stick's position and goes back to the middle when you let go; *Stick Range* sets how far it goes.
 
 | Button | Does |
 | --- | --- |
@@ -45,7 +45,7 @@ The DS's buttons are mapped as usual, and the left stick is a second D-pad. The 
 | Alt + D-pad | moves the cursor |
 | Alt + A | touches |
 | Alt + B | blows into the microphone |
-| Alt + X | closes the lid while held |
+| Alt + X | closes the lid while held; *System → Lid* keeps it closed |
 | Alt + Y, Alt + Select | Swap Screen, Screen Mode |
 
 ## GBA slot

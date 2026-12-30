@@ -103,8 +103,9 @@ module gpu2d_cache
 	//   1: c0 ^ reverse(c1) ^ c2 (BG map cache): keeps a 512-wide map's two screen blocks apart,
 	//      and c2 tells the engines apart
 	//   3: (IDXW EXTW, BG ext-palette cache) a block is one 16-colour group: ext_slot
-	//   4: (IDXW 8, BG texel cache) each bit is one of b[7:0] ^ one of b[14], b[11:8], so the tag
-	//      still identifies the block; tiles a power of two apart do not meet on one slot
+	//   4: (IDXW 8, BG texel cache) each bit is one of b[7:0] ^ some of b[14], b[11:8], so the tag
+	//      still identifies the block; tiles a power of two apart do not meet on one slot, nor do the
+	//      rows of a turned map 128 bytes wide, blocks 4 apart (b[8] is in three bits for that)
 	function automatic logic [IDXW-1:0] idx_of(input blk_t b);
 		logic [3*IDXW-1:0] w;
 		logic [IDXW-1:0] c0, c1, c2, r1;
@@ -124,9 +125,8 @@ module gpu2d_cache
 				b[11] ^ b[3],
 				b[8] ^ b[2],
 				b[9] ^ b[1],
-				b[10] ^ b[0]
+				b[10] ^ b[8] ^ b[0]
 			});
-		;
 		return c0 ^ c1;
 	endfunction
 	logic [IDXW-1:0] fidx;

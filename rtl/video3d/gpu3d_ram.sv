@@ -1,5 +1,33 @@
 // RAM and DSP primitives of the 3D engines.
-//
+
+// A small memory's write address. A pointer register right beside the MLAB would change too soon after the clock
+// for it (hold), and the router can't lengthen so short a wire; a logic cell in between does.
+module mlab_waddr #(
+	parameter int AW = 2,
+	parameter bit ON = 1'b1
+) (
+	input  logic [AW-1:0] a,
+	output logic [AW-1:0] q
+);
+	genvar i;
+	generate
+		for (i = 0; i < AW; i++) begin : g_bit
+`ifdef ALTERA_RESERVED_QIS
+			if (ON) begin : g_on
+				lcell u_l (
+					.in (a[i]),
+					.out(q[i])
+				);
+			end else begin : g_off
+				assign q[i] = a[i];
+			end
+`else
+			assign q[i] = a[i];
+`endif
+		end
+	endgenerate
+endmodule
+
 // gpu3d_ram: simple dual-port RAM, one write port and one registered read port (old data on a same-address
 // read and write). Maps to M10K or MLAB; STYLE is the ramstyle.
 module gpu3d_ram #(
@@ -14,9 +42,17 @@ module gpu3d_ram #(
 	input  logic [AW-1:0] raddr,
 	output logic [ W-1:0] rdata
 );
+	logic [AW-1:0] wa;
+	mlab_waddr #(
+		.AW(AW),
+		.ON(STYLE == "MLAB")
+	) u_wa (
+		.a(waddr),
+		.q(wa)
+	);
 	(* ramstyle = STYLE *) logic [W-1:0] mem[0:(1<<AW)-1];
 	always_ff @(posedge clk) begin
-		if (we) mem[waddr] <= wdata;
+		if (we) mem[wa] <= wdata;
 		rdata <= mem[raddr];
 
 	end
@@ -74,8 +110,13 @@ module gpu3d_lram #(
 			always_ff @(posedge clk) if (we) mem[waddr] <= wdata;
 			always_ff @(negedge clk) rdata <= mem[raddr];
 		end else begin : g_ml
+			logic [AW-1:0] wa;
+			mlab_waddr #(.AW(AW)) u_wa (
+				.a(waddr),
+				.q(wa)
+			);
 			(* ramstyle = "MLAB, no_rw_check" *) logic [W-1:0] mem[0:(1<<AW)-1];
-			always_ff @(posedge clk) if (we) mem[waddr] <= wdata;
+			always_ff @(posedge clk) if (we) mem[wa] <= wdata;
 			assign rdata = mem[raddr];
 		end
 	endgenerate
@@ -231,9 +272,17 @@ module gpu3d_sram_en #(
 	input  logic [AW-1:0] raddr,
 	output logic [ W-1:0] rdata
 );
+	logic [AW-1:0] wa;
+	mlab_waddr #(
+		.AW(AW),
+		.ON(STYLE == "MLAB")
+	) u_wa (
+		.a(waddr),
+		.q(wa)
+	);
 	(* ramstyle = STYLE *) logic [W-1:0] mem[0:(1<<AW)-1];
 	always_ff @(posedge clk) begin
-		if (we) mem[waddr] <= wdata;
+		if (we) mem[wa] <= wdata;
 		if (en) rdata <= mem[raddr];
 	end
 endmodule

@@ -645,8 +645,8 @@ module gpu3d_front #(
 	// datapath.
 
 	logic l_fill, r_fill;
+	logic [1:0] l_kind, r_kind;
 	logic             ep_k;  // EdgeParams side being computed
-	logic             ep_neg;  // its coverage numerator was negative
 	// per attribute (r g b s t), left/right after the swap: one a clock
 	logic [2:0]       at_k;
 	logic [4:0]       a_alt;  // left < right
@@ -753,12 +753,12 @@ module gpu3d_front #(
 	logic signed [11:0] ep_len_c;
 	logic               ep_covx_c;
 	logic        [ 4:0] ep_cov5_c;
-	// Coverage numerator of an X-major edge: |startx * 1024 + 0x200|. Only S' = startx or ~startx (negative)
-	// is registered; the numerator is (S' * ylen) << 10 + ylen << 9, -+ 1 on a negative slope.
-	logic [11:0] ep_sx_c, ep_sx;
+	// DS: an X-major edge's coverage starts at (x + 1/2) * the slope ylen / xlen, which has 19 fraction bits and
+	// is rounded up. x is the span's first pixel, counted from the edge's upper end; on a falling edge that is
+	// from the right, so the coverage is the complement.
+	logic signed [12:0] ep_sx_c, ep_sx;
 
 	logic               ep_go;  // coverage division needed
-	logic               ep_negn_c;
 	// the slope EdgeParams uses (ep_k ^ sw), registered in SS_EPS
 	logic signed [31:0] ps_dx;
 	logic        [26:0] ps_inc;
@@ -770,7 +770,6 @@ module gpu3d_front #(
 			logic sel, sd;
 			logic signed [31:0] dx, inc;
 			logic signed [12:0] len, startx;
-			logic signed [24:0] cn;
 			logic        [ 5:0] cov;
 			logic signed [31:0] c;
 			logic        [27:0] lsum;
@@ -781,12 +780,10 @@ module gpu3d_front #(
 			inc       = $signed({5'b0, ps_inc});
 			len       = 13'sd1;
 			startx    = '0;
-			cn        = '0;
 			cov       = '0;
 			ep_len_c  = 12'sd1;
 			ep_covx_c = 1'b0;
 			ep_cov5_c = 5'd0;
-			ep_negn_c = 1'b0;
 			ep_sx_c   = '0;
 			// One adder of inc and dx's low bits L = dx[17:0] for both slope kinds (0 <= inc < 2^27):
 			//   X-major length (dx >>> 18) - ((dx - inc) >>> 18) or ((dx + inc) >>> 18) - (dx >>> 18), mod
@@ -799,13 +796,9 @@ module gpu3d_front #(
 			if (ps_xmaj) begin
 				if (!sw || sd) len = 13'(lsum[27:18]);
 				startx = 13'(dx >>> 18);
-				if (ps_neg) startx = $signed({3'b0, ps_xlen}) - startx;
-				if (sd) startx = startx - len + 13'sd1;
+				if (sd) startx = ps_neg ? startx + len - 13'sd1 : startx - len + 13'sd1;
 				ep_len_c  = sw ? 12'sd1 : 12'(len);
-				cn        = $signed({startx, 10'b0}) + (25'sh200);
-				ep_negn_c = cn < 0;
-
-				ep_sx_c   = startx[12] ? ~startx[11:0] : startx[11:0];
+				ep_sx_c   = ps_neg ? startx - 13'sd1 : startx;
 				ep_covx_c = 1'b1;
 			end else begin
 				// DS: 0 at both ends of a polygon without height (ylen 0), so a single dot is hidden
@@ -828,29 +821,18 @@ module gpu3d_front #(
 		end
 	end
 
-	// ---- dividers: u_div for the edge stages' perspective factor, u_epdiv for the coverage start
-	// (|cn| * ylen) / xlen, only needed with AA
+	// ---- dividers: u_div for the edge stages' perspective factor, u_epdiv for the slope of the coverage,
+	// only needed with AA
 	logic ed_start, ed_busy;
 
-	logic [31:0] ed_q;
+	localparam int SQB = 28;
+	logic [SQB-1:0] ed_q;
 
-	// the numerator |cn| * ylen -+ 1 from SS_EP's registers, which hold until the divider takes it the clock
-	// after SS_EPM
-	wire  [ 7:0] ep_ylw = ps_ylen;
-	wire         ep_sbw = ps_neg;
-	wire  [ 9:0] ed_dnw = ps_xlen;
-	wire  [31:0] ep_adj = !ep_sbw ? 32'd0 : ep_neg ? 32'd1 : 32'hFFFF_FFFF;
-	// ((2S' + 1) * ylen) << 9: one 13 x 8 product in a DSP block
-	logic [20:0] ep_sxy;
-
-	gpu3d_muld u_epmul (
-		.a({ep_sx, 1'b1}),
-		.b(ep_ylw),
-		.p(ep_sxy)
-	);
-
-	wire [31:0] ep_num = (32'(ep_sxy) << 9) + ep_adj;
-	wire [31:0] ed_numw = ep_num;
+	// (ylen << 19) + xlen - 1, from registers that hold while it runs
+	wire [SQB-1:0] ed_numw = {1'b0, ps_ylen, 9'd0, 10'(ps_xlen - 10'd1)};
+	wire [    9:0] ed_dnw = ps_xlen;
+	// (2x + 1) * slope, in a DSP block
+	(* multstyle = "dsp" *) wire signed [34:0] ep_cov = $signed({ep_sx, 1'b1}) * $signed({1'b0, ed_q[19:0]});
 
 	// a 10-bit quotient: num < den << 10
 	localparam int EQB = 10;
@@ -871,14 +853,15 @@ module gpu3d_front #(
 	);
 	assign e_dv_q = 18'(e_q10[9:0]);
 
-	// numerator and divisor hold while it runs; only the quotient's low 10 bits are used
+	// numerator and divisor hold while it runs; the quotient has at most 20 bits
 	gpu3d_div4 #(
-		.NW(32),
+		.NW(SQB),
 		.DW(10),
-		.QB(32),
+		.QB(SQB),
 		.MQ(1'b1),
 		.DH(EPH),
-		.NH(EPH)
+		.NH(EPH),
+		.QL(20)
 	) u_epdiv (
 		.clk,
 		.rst,
@@ -897,18 +880,17 @@ module gpu3d_front #(
 	// number.
 	logic [CIW-1:0] cv_n;  // the span number this span gets (fe_desc.ci), counted with fe_wr
 
-	logic [   31:0] cq;
-	logic [    9:0] cs;
+	logic [    9:0] cq, cs;
 	// ep_cov5_c holds from SS_EP on
 	logic [    4:0] cy_r;
 
 	always_ff @(posedge clk) cy_r <= ep_k ? ~ep_cov5_c : ep_cov5_c;
 
 	always_comb begin
-		cq = ep_neg ? -ed_q : ed_q;
-		if (cq[9:0] == 10'h3FF) cq[9:0] = 10'd0;
+		cq = ep_cov[19:10] ^ {10{ps_neg}};
+		if (cq == 10'h3FF) cq = 10'd0;
 
-		cs = ep_covx_c ? cq[9:0] : {cy_r, 5'd0};
+		cs = ep_covx_c ? cq : {cy_r, 5'd0};
 
 	end
 	gpu3d_lram #(
@@ -938,6 +920,31 @@ module gpu3d_front #(
 		fx_s0 = sw ? xe : xs;
 		fx_e0 = sw ? xs : xe;
 		fx_xd = 10'(fx_e0 + 12'sd1 - fx_s0);
+	end
+
+	// DS, Z-buffer: along a span the depth goes from the left end in whole steps, |zr - zl| / width without its
+	// lowest bit. One multiplier takes the table's 2^37 / width in two halves; it is done as SS_ATTR ends.
+	logic signed [24:0] zs_d;  // the difference, also for the W-buffer
+	logic [22:0] zs_a, zs_s;
+	logic [18:0] zs_b;
+	logic [41:0] zs_m, zs_p;
+	logic [22:0] zs_l;
+	gpu3d_muld #(
+		.AW(23),
+		.BW(19)
+	) u_zstep (
+		.a(zs_a),
+		.b(zs_b),
+		.p(zs_m)
+	);
+	wire [41:0] zs_sum = zs_p + 42'(zs_l);
+	always_ff @(posedge clk) begin
+		zs_d <= $signed({1'b0, zr}) - $signed({1'b0, zl});
+		zs_a <= 23'((zs_d[24] ? 24'(-zs_d) : zs_d[23:0]) >> 1);
+		zs_b <= at_k == 3'd1 ? lr_q[18:0] : lr_q[37:19];
+		zs_p <= zs_m;
+		zs_l <= zs_p[41:19];
+		if (ss == SS_ATTR && at_k == 3'd4) zs_s <= zs_sum[40:18];
 	end
 
 	// W at the span ends, after the swap, for the linear test in SS_FILL
@@ -999,16 +1006,12 @@ module gpu3d_front #(
 						r_len <= ep_len_c;
 
 					end
-					ep_neg <= ep_negn_c;
-
 					ep_sx  <= ep_sx_c;
 					ep_go  <= dispcnt[4] && ep_covx_c;
 					ss     <= SS_EPM;
 				end
 				SS_EPM:
 				if (!ep_go || f_dv_gnt) begin
-					// DS: (cn * ylen - 1) / xlen on negative edges, truncated toward zero; cn is never 0, so
-					// |cn * ylen - 1| = |cn| * ylen -+ 1
 					if (ep_go) begin
 						ed_start <= 1'b1;
 
@@ -1045,6 +1048,8 @@ module gpu3d_front #(
 
 						r_fill <= (!e_neg[1] && e_xmaj[1]) || (e_inc[1] == 0) || (ybm && e_xmaj[1] && xne);
 					end
+					l_kind <= {e_xmaj[sw], e_neg[sw]};
+					r_kind <= {e_xmaj[!sw], e_neg[!sw]};
 					xdiffx <= fx_xd;
 
 					// equal W with the low seven bits clear
@@ -1348,14 +1353,13 @@ module gpu3d_front #(
 		// the reciprocal travels in the quotient fields
 		fe_desc.aqs    = 80'(lr_q);
 		fe_desc.ars    = '0;
-		begin
-			logic signed [24:0] delta;
-			delta                     = $signed({1'b0, zr}) - $signed({1'b0, zl});
-			fe_desc.zbase             = zl;
-			{fe_desc.zlt, fe_desc.dz} = delta;
-		end
+		fe_desc.zbase    = zl;
+		fe_desc.zlt      = zs_d[24];
+		fe_desc.dz       = s_wbuf ? zs_d[23:0] : {zs_s, 1'b0};
 		fe_desc.ci = 4'(cv_n);
 		fe_desc.lp = y[0];
+		fe_desc.lk = l_kind;
+		fe_desc.rk = r_kind;
 	end
 	assign fe_wr    = (ss == SS_OUT) && !s_drop && !nx_full;
 

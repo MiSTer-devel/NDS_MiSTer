@@ -12,10 +12,18 @@ module gpu2d_ram #(
 	input  logic [AW-1:0] raddr,
 	output logic [ W-1:0] rdata
 );
+	logic [AW-1:0] wa;
+	mlab_waddr #(
+		.AW(AW),
+		.ON(STYLE == "MLAB")
+	) u_wa (
+		.a(waddr),
+		.q(wa)
+	);
 	(* ramstyle = STYLE *) logic [W-1:0] mem[0:(1<<AW)-1];
 	initial for (int i = 0; i < (1 << AW); i++) mem[i] = '0;
 	always_ff @(posedge clk) begin
-		if (we) mem[waddr] <= wdata;
+		if (we) mem[wa] <= wdata;
 		rdata <= mem[raddr];
 	end
 endmodule
@@ -33,9 +41,17 @@ module gpu2d_mlab #(
 	input  logic [AW-1:0] raddr,
 	output logic [ W-1:0] rdata
 );
+	logic [AW-1:0] wa;
+	mlab_waddr #(
+		.AW(AW),
+		.ON(1'b1)
+	) u_wa (
+		.a(waddr),
+		.q(wa)
+	);
 	(* ramstyle = STYLE *) logic [W-1:0] mem[0:(1<<AW)-1];
 	always_ff @(posedge clk) begin
-		if (we) mem[waddr] <= wdata;
+		if (we) mem[wa] <= wdata;
 		rdata <= mem[raddr];
 	end
 endmodule

@@ -15,7 +15,9 @@
 // three files, but no game; if one is missing the game starts directly. The reset always ends in step with the picture (nds_video). A GBA game or its save picked during a game counts from the next
 // start; without a GBA game the slot holds a Rumble Pak.
 module nds_system #(
-	parameter bit MEM_DIRTY = 1'b1  // memory powers up random: the boot program clears it, 0.3 s
+	parameter bit MEM_DIRTY = 1'b1, // memory powers up random: the boot program clears it, 0.3 s
+	parameter int SECOND    = 67027964,  // clocks in a second
+	parameter int ASK       = 27    // clocks without a file until the player is told what the DS's menu lacks: 2^27, 2 s
 ) (
 	input  logic        clk,          // 67.03 MHz
 	input  logic        clk_2x,
@@ -28,9 +30,12 @@ module nds_system #(
 	input  logic        set_sizes,    // a large and a small screen
 	input  logic        set_dual,     // one screen on HDMI, the other on the analog output
 	input  logic [ 1:0] set_turn,     // the screens turned: 1 left, 2 right
-	input  logic [ 5:0] set_gap,      // pixels between them
+	input  logic [ 6:0] set_gap,      // pixels between them
 	input  logic        set_lower,
+	input  logic        set_center,   // the touch cursor goes back to the middle with the stick
+	input  logic [ 2:0] set_range,    // and how far it goes: 100, 125, 150, 175, 200 %
 	input  logic        set_menu,     // start with the DS's own menu
+	input  logic        set_lid,      // the lid is closed
 	// save states
 	input  logic        ss_save,      // one clock
 	input  logic        ss_restore,
@@ -40,7 +45,7 @@ module nds_system #(
 	input  logic [15:0] stick,        // right one: the cursor
 	input  logic [15:0] stick_pad,    // left one: a D-pad
 	input  logic [24:0] mouse,
-	input  logic [64:0] rtc,          // hps_io's RTC, BCD
+	input  logic [64:0] rtc,          // hps_io's RTC, BCD; bit 64 changes with each new time
 	// files
 	input  logic        ioctl_download,
 	input  logic [ 7:0] ioctl_index,
@@ -108,28 +113,10 @@ module nds_system #(
 	// the DS's own ARM7 BIOS
 	output logic [ 3:0] notice
 );
-	// Settings for a DS without a firmware file: the header's first 12 words, then a user settings block
-	function automatic logic [31:0] fw_default(input logic [5:0] n, input logic half);
-		logic [31:0] d;
-		case (n)
-			6'd8: d = half ? 32'hFFFF_3FC0 : 32'hFFFF_7FC0;  // user settings in the last 512 bytes
-			6'd12: d = 32'h0100_0005;  // version 5, birthday 1 January
-			6'd13: d = 32'h004D_0001;  // name: MiSTer
-			6'd14: d = 32'h0053_0069;
-			6'd15: d = 32'h0065_0054;
-			6'd16: d = 32'h0000_0072;
-			6'd18: d = 32'h0006_0000;
-			6'd35: d = 32'h0FF0_0000;
-			6'd36: d = 32'hBFFF_0BF0;  // touch: (255, 191) reads FF0h, BF0h
-			6'd37: d = 32'h0000_FC31;  // English, backlight high, settings complete
-			6'd40: d = 32'h1F70_0000;  // update counter 0, CRC16
-			default: d = n < 6'd12 ? 32'hFFFF_FFFF : 32'd0;
-		endcase
-		fw_default = d;
-	endfunction
+	// ---- settings for a DS without a firmware file, or with a blank one
 	logic        df_go, df_have;  // they are being put into place; they are there
-	logic [ 5:0] df_n;
-	logic        df_2nd;  // the settings' second copy
+	logic [ 8:0] df_n;
+	logic [31:0] df_d;
 
 	// ---------------------------------------------------------------- files
 	logic        bios_wr, bios_7;
@@ -141,6 +128,7 @@ module nds_system #(
 	logic [ 1:0] have_bios;
 	logic        new_game;  // its header has not been read yet
 	logic [ 9:0] nand_base;  // where a NAND card's save starts, else 0
+	logic        flash8;  // the card has a save chip of 8 MiB (Art Academy). It is kept like a NAND save of that size
 	logic        im_loading, im_req, im_fw, im_nand, im_we, im_ack, sd_im_ack, dd_im_ack, sv_new, fw_have, fw_menu, fw_half;
 	logic [23:2] im_addr;
 	logic [31:0] im_wdata, im_rdata, sd_im_rdata, dd_im_rdata;
@@ -205,17 +193,12 @@ module nds_system #(
 		// ---- default settings
 		if (df_start) begin
 			df_go  <= 1'b1;
-			df_n   <= 6'd0;
-			df_2nd <= 1'b0;
+			df_n   <= 9'd0;
 		end
 		if (df_req && dd_im_ack) begin
 			df_req <= 1'b0;
-			df_n   <= df_n + 6'd1;
-			if (df_n == 6'd40) begin
-				df_n   <= 6'd12;
-				df_2nd <= 1'b1;
-				if (df_2nd) {df_go, df_have} <= 2'b01;
-			end
+			df_n   <= df_n + 9'd1;
+			if (&df_n) {df_go, df_have} <= 2'b01;
 		end else if (df_go) df_req <= 1'b1;
 		if (img_mounted[1]) {df_go, df_have, df_req} <= 3'd0;
 		if (rst) begin
@@ -225,7 +208,12 @@ module nds_system #(
 			{df_go, df_have, df_req} <= 3'd0;
 		end
 	end
-	wire [15:0] df_at = df_n < 6'd12 ? {10'd0, df_n} : {!fw_half, 15'h7F80} + {9'd0, df_2nd, 6'd0} + {10'd0, df_n - 6'd12};
+	wire [15:0] df_at = df_n[8:7] == 2'd0 ? {7'd0, df_n} : {!fw_half, 6'h3F, df_n};
+	nds_fwinit u_fwinit (
+		.n   (df_n),
+		.half(fw_half),
+		.d   (df_d)
+	);
 
 	nds_images u_images (
 		.clk,
@@ -253,8 +241,8 @@ module nds_system #(
 		.fw_block  (df_req ? df_at[15:7] : sr_addr[17:9]),
 		.nand_base,
 		.nand_wait (new_game),
-		.nand_mark (ds_cr_req && ds_cr_we && cr_ack && !hd_req),
-		.nand_piece(ds_cr_addr[23:12]),
+		.nand_mark (ds_cr_req && ds_cr_we && cr_ack && !hd_req || fs_req && fs_we && fs_ack),
+		.nand_piece(flash8 ? fs_at[23:12] : ds_cr_addr[23:12]),
 		.m_req     (im_req),
 		.m_fw      (im_fw),
 		.m_nand    (im_nand),
@@ -337,6 +325,9 @@ module nds_system #(
 					bs     <= B_HEAD;
 				end
 				if (hw == 4'd11) begin
+					flash8 <= 1'b0;
+					if (cr_rdata == "EAAV" || cr_rdata == "VAAV" || cr_rdata == "JAAV" || cr_rdata == "KAAV")
+						{flash8, nand_base} <= {1'b1, 10'h390};
 					have_game  <= rom_size != 32'd0;
 					new_game <= 1'b0;
 					bs       <= B_WAIT;
@@ -359,20 +350,26 @@ module nds_system #(
 			have_game  <= 1'b0;
 			rom_size <= 32'd0;
 			nand_base <= 10'd0;
+			flash8 <= 1'b0;
 		end
 	end
 
 	logic [2:0] st_note;
 	logic       big_q;
+	logic       ask;  // whether the DS's menu has its files. A saved setting comes before them, so wait for a pause
+	logic [ASK-1:0] ask_n;
 	// ---- why the DS does not start
 	always_ff @(posedge clk) begin
 		notice <= st_note > 3'd1 ? {1'b0, st_note} + 4'd1 : 4'd0;
 		big_q  <= too_big;
 		if (too_big && !big_q) notice <= 4'd6;
-		else if (set_menu && !menu_q && have_bios != 2'b11) notice <= 4'd1;
-		else if (set_menu && !menu_q && !fw_menu) notice <= 4'd2;
+		else if (ask && &ask_n && set_menu) notice <= have_bios != 2'b11 ? 4'd1 : !fw_menu ? 4'd2 : 4'd0;
 		if (gba_start && !ds_rst) notice <= 4'd7;
 		if (no_key && !have_bios[1]) notice <= 4'd8;
+		ask_n <= ask_n + 1'd1;
+		if (&ask_n) ask <= 1'b0;
+		if (rst || (set_menu && !menu_q)) ask <= 1'b1;
+		if (rst || menu_q != set_menu || ioctl_download || im_loading || img_mounted != 3'd0) ask_n <= '0;
 	end
 
 	// ---------------------------------------------------------------- picture and controls
@@ -431,6 +428,8 @@ module nds_system #(
 		.set_toggle,
 		.set_sizes(set_sizes || set_dual),
 		.set_lower,
+		.set_center,
+		.set_range,
 		.toggle,
 		.lower,
 		.keys,
@@ -446,7 +445,7 @@ module nds_system #(
 	logic [28:0] fb_addr;
 	logic [63:0] fb_data;
 	always_ff @(posedge clk) begin
-		fb_on <= set_turn != 2'd0 || dual || ((set_stack || set_sizes || set_gap != 6'd0) && !toggle);
+		fb_on <= set_turn != 2'd0 || dual || ((set_stack || set_sizes || set_gap != 7'd0) && !toggle);
 		one_w <= !fb_on ? (toggle ? 10'd256 : 10'd512) : set_sizes && !toggle && !dual ? fb_w[10:1] : fb_w[9:0];
 		one_h <= !fb_on ? 10'd192 : set_sizes && !toggle && !dual ? fb_h[10:1] : fb_h[9:0];
 	end
@@ -523,6 +522,11 @@ module nds_system #(
 		rum_t  <= ds_rst ? 22'd0 : rum_tick ? '1 : rum_t - 22'(rumble);
 		rumble <= rum_t > 22'd1;
 	end
+	logic        fs_req, fs_we, fs_ack;
+	logic [22:2] fs_addr;
+	logic [ 3:0] fs_be;
+	logic [31:0] fs_wdata, fs_rdata;
+	wire  [23:2] fs_at = {3'(fs_addr[22:21]) + 3'd1, fs_addr[20:2]};  // 8 MiB from 0x3D200000, where nds_images keeps them
 	logic        aud_valid;
 	logic [15:0] ds_l, ds_r;
 	always_ff @(posedge clk)
@@ -541,6 +545,25 @@ module nds_system #(
 			21'h100000: sv_kind = 3'd7;
 			default:    sv_kind = 3'd0;
 		endcase
+
+	// Main sends the time only once, while the core is still in reset. The DS starts later, and again after each
+	// reset: the seconds in between count too, whatever rst does.
+	logic        rtc_q = 1'b0, rtc_have = 1'b0;
+	logic [25:0] rtc_part = '0;
+	logic [31:0] rtc_since = '0;
+	always_ff @(posedge clk) begin
+		rtc_q    <= rtc[64];
+		rtc_part <= rtc_part + 26'd1;
+		if (rtc_part == 26'(SECOND - 1)) begin
+			rtc_part  <= '0;
+			rtc_since <= rtc_since + 32'(rtc_have);
+		end
+		if (rtc[64] != rtc_q) begin
+			rtc_have  <= 1'b1;
+			rtc_part  <= '0;
+			rtc_since <= '0;
+		end
+	end
 
 	nds_top u_ds (
 		.clk,
@@ -563,7 +586,15 @@ module nds_system #(
 		.gba_wr     (),
 		.rumble     (rum_tick),
 		.save_type  (),
-		.nand_base,
+		.nand_base  (flash8 ? 10'd0 : nand_base),
+		.flash8,
+		.fs_req,
+		.fs_we,
+		.fs_addr,
+		.fs_be,
+		.fs_wdata,
+		.fs_ack,
+		.fs_rdata,
 		.clk_74a    (clk),
 		.ss_start   (st_start),
 		.ss_load    (st_load),
@@ -586,7 +617,7 @@ module nds_system #(
 		.ss_took    (),
 		.ss_pages   (st_pages),
 		.ss_page    (st_page),
-		.lid,
+		.lid        (lid || set_lid),
 		.blow,
 		.keys,
 		.pen,
@@ -596,6 +627,7 @@ module nds_system #(
 		.rtc_valid  (1'b1),
 		.rtc_date   ({8'h20, rtc[47:40], rtc[39:32], rtc[31:24]}),
 		.rtc_time   ({8'h00, rtc[23:0]}),
+		.rtc_since,
 		.mr_req,
 		.mr_we,
 		.mr_addr,
@@ -885,12 +917,19 @@ module nds_system #(
 		.wl_wdata,
 		.wl_ack,
 		.wl_rdata,
+		.fs_req   (fs_req && !ds_rst),
+		.fs_we,
+		.fs_addr  (fs_at),
+		.fs_be,
+		.fs_wdata,
+		.fs_ack,
+		.fs_rdata,
 		.rst_im   (rst),
 		.im_req   (df_req || (im_req && im_dd)),
 		.im_we    (df_req || im_we),
 		.im_nand  (im_nand && !df_req),
 		.im_addr  (df_req ? df_at : im_addr),
-		.im_wdata (df_req ? fw_default(df_n, fw_half) : im_wdata),
+		.im_wdata (df_req ? df_d : im_wdata),
 		.im_ack   (dd_im_ack),
 		.im_rdata (dd_im_rdata),
 		.fb_req,

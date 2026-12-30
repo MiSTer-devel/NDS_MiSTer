@@ -96,7 +96,8 @@ module sys_timers (
 	wire       due = arm && togo == 4'd0;  // at the visit's tick edge, or this one after a non-tick visit
 	// (an earlier arm fires one due at the visit's own tick edge; after a write on that edge it
 	// fires here, one clock late)
-	wire       now = due && (!s_tk || s_wr);
+	// While the DS sleeps there are visits without a tick in a row: the overflow stays armed until the next one.
+	wire       now = due && (s_tk ? s_wr : tick);
 	wire       link = run && s_cn[2] && ones;  // the next overflow below steps it over
 	logic [7:0]
 		fire, sk, wv;  // sk: the entry the look-ahead is for; wv: written now (its arm no longer holds)
@@ -146,7 +147,7 @@ module sys_timers (
 			if (late && i[1:0] != 2'd3) c_p[i+3'd1] <= 1'b1;
 			if (late && cn[3]) irq[i] <= 1'b1;  // (what was due before a write: the old enable)
 			if (s_v && !s_f) begin  // (a fire since the visit: the next visit arms the next one)
-				av[s_k] <= arm && !due;
+				av[s_k] <= arm && !(due && (s_tk || tick));
 				ch[s_k] <= link;
 				tg[s_k] <= s_cn[1:0] == 2'd0 ? s_gt + togo : 4'hF;
 			end

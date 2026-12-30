@@ -61,6 +61,7 @@ module nds_sys #(
 	input  logic [31:0] irq_ext9,
 	input  logic [31:0] irq_ext7,
 	input  logic        if_put,  // a save state restores IF (sys_irq put)
+	input  logic        asleep,  // the timers stand still
 	output logic        f1024,   // the timers' F/1024 tick (sound's output step)
 	output logic        irq9,
 	output logic        irq7,
@@ -285,15 +286,16 @@ module nds_sys #(
 	logic [3:0] tirq9, tirq7;
 	// the timers' free-running prescaler; reset leaves it alone
 	logic [9:0] tmr_dv = '0;
-	always_ff @(posedge clk) if (tick) tmr_dv <= tmr_dv + 10'd1;
-	wire [3:0] tmr_tap = {&tmr_dv[9:0], &tmr_dv[7:0], &tmr_dv[5:0], 1'b1} & {4{tick}};
+	wire        tmr_tick = tick && !asleep;
+	always_ff @(posedge clk) if (tmr_tick) tmr_dv <= tmr_dv + 10'd1;
+	wire [3:0] tmr_tap = {&tmr_dv[9:0], &tmr_dv[7:0], &tmr_dv[5:0], 1'b1} & {4{tmr_tick}};
 	assign f1024 = tmr_tap[3];
 	logic [31:0] t_rd;
 	logic [ 7:0] tirq  /*verilator public_flat_rd*/;
 	sys_timers u_tmr (
 		.clk,
 		.rst,
-		.tick,
+		.tick (tmr_tick),
 		.dv   (tmr_dv),
 		.acc  (io_tmr),
 		.acc_i({!a9, w[1:0]}),

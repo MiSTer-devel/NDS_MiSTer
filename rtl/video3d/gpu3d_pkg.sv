@@ -20,7 +20,8 @@ package gpu3d_pkg;
 		// linear interpolation: ad / xdiff and ad % xdiff
 		logic [4:0][15:0] aqs;
 		logic [4:0][9:0] ars;
-		// Depth: left Z, and the difference to the right as {zlt, dz}.
+		// Depth: left Z, and {zlt, dz}: the difference to the right (W-buffer), or the step a pixel, dz, down if
+		// zlt (Z-buffer).
 		logic [23:0] zbase, dz;
 		logic zlt;
 		logic [22:0] xrecip;
@@ -32,6 +33,7 @@ package gpu3d_pkg;
 		logic [8:0] tbase;
 		logic [9:0] tad;
 		logic lp;  // line parity (gpu3d_raster's line buffers)
+		logic [1:0] lk, rk;  // the left and right edge's slope: {X-major, falling}
 		// The four coverage fields above are 0: the span's coverage start and step per side are in
 		// gpu3d_front's u_cv MLAB at {ci, side}.
 		logic [3:0] ci;

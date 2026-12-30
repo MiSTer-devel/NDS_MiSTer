@@ -23,7 +23,7 @@ module nds_layout (
 	input  logic        sizes,      // two: a large and a small one
 	input  logic        lower,      // the lower screen is the primary one: shown, left, or large
 	input  logic [ 1:0] turn,       // 1 left, 2 right
-	input  logic [ 5:0] gap,        // pixels between the screens, even
+	input  logic [ 6:0] gap,        // pixels between the screens, even
 	// the DS's pixels
 	input  logic        px_valid,
 	input  logic        px_eng,
@@ -87,10 +87,10 @@ module nds_layout (
 		logic       sizes;
 		logic       lower;
 		logic [1:0] turn;
-		logic [5:0] gap;
+		logic [6:0] gap;
 	} set_t;
 	set_t        now, set;  // the settings; those of the picture being drawn
-	assign now = '{one, stacked && !one, sizes && !one, lower, turn, one ? 6'd0 : gap};
+	assign now = '{one, stacked && !one, sizes && !one, lower, turn, one ? 7'd0 : gap};
 	// where a screen's corner is, and the picture's size
 	logic        second;  // the lower screen is the second one (right, or below)
 	logic        big1, big2;  // the first and the second screen are large
@@ -106,12 +106,12 @@ module nds_layout (
 		big2   <= set.sizes && set.lower == second;
 		{w1, h1} <= big1 ? {w0[8:0], 1'b0, h0[8:0], 1'b0} : {w0, h0};
 		{w2, h2} <= set.one ? 20'd0 : big2 ? {w0[8:0], 1'b0, h0[8:0], 1'b0} : {w0, h0};
-		pic_w  <= set.stacked ? (big2 ? w2 : w1) : w1 + w2 + {4'd0, set.gap};
-		pic_h  <= set.stacked ? h1 + h2 + {4'd0, set.gap} : big2 ? h2 : h1;
+		pic_w  <= set.stacked ? (big2 ? w2 : w1) : w1 + w2 + {3'd0, set.gap};
+		pic_h  <= set.stacked ? h1 + h2 + {3'd0, set.gap} : big2 ? h2 : h1;
 		x_1    <= set.stacked ? (pic_w - w1) >> 1 : 10'd0;
 		y_1    <= set.stacked ? 10'd0 : (pic_h - h1) >> 1;
-		x_2    <= set.stacked ? (pic_w - w2) >> 1 : w1 + {4'd0, set.gap};
-		y_2    <= set.stacked ? h1 + {4'd0, set.gap} : (pic_h - h2) >> 1;
+		x_2    <= set.stacked ? (pic_w - w2) >> 1 : w1 + {3'd0, set.gap};
+		y_2    <= set.stacked ? h1 + {3'd0, set.gap} : (pic_h - h2) >> 1;
 	end
 
 	// ---------------------------------------------------------------- drawing
@@ -161,15 +161,15 @@ module nds_layout (
 	} step_t;
 	step_t       p;
 	logic        p_cur;
-	logic [ 7:0] dx, dy;
+	logic [ 8:0] dx, dy;  // from the cursor's upper left corner
 	logic [ 7:0] rd_y;
 	assign rd_y = turned && !big ? {ly[7:1], rd_a[8]} : ly;
 	always_ff @(posedge clk) begin
 		taken <= 1'b0;
 		p     <= '0;
 		p_cur <= cur_on && scr;
-		dx    <= rd_a[7:0] - cur_x + 8'd4;
-		dy    <= rd_y - cur_y + 8'd4;
+		dx    <= {1'b0, rd_a[7:0]} - {1'b0, cur_x} + 9'd4;
+		dy    <= {1'b0, rd_y} - {1'b0, cur_y} + 9'd4;
 		case (s)
 			S_WAIT:
 			if (want && !taken) begin
@@ -240,8 +240,8 @@ module nds_layout (
 	end
 
 	// ---------------------------------------------------------------- pixels to 8 bytes
-	wire         on_cur = p_cur && ((dx == 8'd4 && dy < 8'd9) || (dy == 8'd4 && dx < 8'd9) ||
-		(cur_down && dx > 8'd1 && dx < 8'd7 && dy > 8'd1 && dy < 8'd7)) && (cur_down || dx != 8'd4 || dy != 8'd4);
+	wire         on_cur = p_cur && ((dx == 9'd4 && dy < 9'd9) || (dy == 9'd4 && dx < 9'd9) ||
+		(cur_down && dx > 9'd1 && dx < 9'd7 && dy > 9'd1 && dy < 9'd7)) && (cur_down || dx != 9'd4 || dy != 9'd4);
 	wire  [23:0] rgb = p.black ? 24'd0 :
 		{rd_q[17:12], rd_q[17:16], rd_q[11:6], rd_q[11:10], rd_q[5:0], rd_q[5:4]} ^ {24{on_cur}};
 	logic [23:0] first;

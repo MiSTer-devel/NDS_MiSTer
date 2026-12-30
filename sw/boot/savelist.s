@@ -4,8 +4,8 @@
 @ Save types for the boot program (boot9.s). Byte 0: number of exception entries; byte 4: number of letters;
 @ byte 8: save type of each code; byte 16: the first letters of the gamecodes listed; byte 32: the exceptions
 @ (whole gamecodes), then a 36 x 36 bit map per letter, then the types of the set bits.
-@ By hand: VAAV, VAAJ and VAAK (Art Academy) are no exceptions. Their 8 MiB of flash has no type here; like VAAE
-@ they get the largest, 1 MiB.
+@ By hand: VAAV, VAAJ and VAAK (Art Academy) are no exceptions. Like VAAE they get the
+@ largest type; the core knows that their chip has 8 MiB.
         .text
         .align  2
         .global savelist

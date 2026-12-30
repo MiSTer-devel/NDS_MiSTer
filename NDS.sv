@@ -27,13 +27,13 @@ localparam CONF_STR = {
 	"-;",
 	"FS1,NDS,Load Game,22800000;",
 	"-;",
-	"P1,Screens;",
+	"P1,Display Options;",
 	"P1-;",
 	"P1O[2:1],Screen Mode,Side by Side,Stacked,Toggle,HDMI + Analog;",
 	"D2P1O[15],Sizes,Equal,Large & Small;",
 	"P1O[14],Primary Screen,Top,Bottom;",
 	"P1O[17:16],Rotation,None,Left,Right;",
-	"D2P1O[20:18],Gap,None,8 Pixels,16 Pixels,24 Pixels,48 Pixels;",
+	"D2P1O[20:18],Gap,None,8 Pixels,16 Pixels,24 Pixels,48 Pixels,64 Pixels,96 Pixels;",
 	"P2,Audio & Video;",
 	"P2-;",
 	"P2O[122:121],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
@@ -41,6 +41,10 @@ localparam CONF_STR = {
 	"P2O[6:4],Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
 	"P2-;",
 	"P2O[13:12],Stereo Mix,None,25%,50%,100%;",
+	"P6,Touch;",
+	"P6-;",
+	"P6O[21],Return to Center,Off,On;",
+	"D3P6O[24:22],Stick Range,100%,125%,150%,175%,200%;",
 	"P3,Save States;",
 	"P3-;",
 	"P3O[9:8],Slot,1,2,3,4;",
@@ -57,16 +61,17 @@ localparam CONF_STR = {
 	"P5,System;",
 	"P5-;",
 	"P5O[3],Start-up,Game,DS Menu;",
+	"P5O[25],Lid,Open,Closed;",
 	"-;",
 	"R[0],Reset;",
 	"J1,A,B,X,Y,L,R,Select,Start,Touch,Swap Screen,Screen Mode,Alt;",
 	"jn,A,B,X,Y,L,R,Select,Start,R2,R3,L3,L2;",
-	"I,DS Menu needs boot0.rom boot1.rom,",
+	"I,DS Menu needs boot0 + boot1.rom,",  // the notices in order: a comma ends one, 31 characters at most
 	"DS Menu needs boot1.vhd,",
 	"State restored,",
 	"This slot is empty,",
 	"No save state possible now,",
-	"Game too large: trim the file,",
+	"Game too large,",
 	"GBA games do not run,",
 	"Encrypted game: needs boot1.rom;",
 	"v,1;",  // count up when options change their meaning: everyone's settings go back to the defaults
@@ -132,7 +137,7 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(3), .WIDE(1)) hps_io
 	.status(status),
 	.status_in('0),
 	.status_set(1'b0),
-	.status_menumask({13'd0, status[2], gba_have, have[3]}),  // 0: a game is loaded, 1: a GBA game too, 2: one screen each
+	.status_menumask({12'd0, ~status[21], status[2], gba_have, have[3]}),  // 0: a game is loaded, 1: a GBA game too, 2: one screen each, 3: no Return to Center
 	.buttons(buttons),
 	.info_req(|notice),
 	.info({4'd0, notice}),
@@ -211,7 +216,7 @@ wire [15:0] sd_dq_o;
 reg  [15:0] sd_dq_i;
 wire        fb_on;
 wire  [9:0] one_w, one_h;
-wire  [5:0] gap = status[20:18] == 3'd4 ? 6'd48 : {1'b0, status[19:18], 3'd0};
+wire  [6:0] gap = status[20] ? (status[19] ? 7'd96 : status[18] ? 7'd64 : 7'd48) : {2'b00, status[19:18], 3'd0};
 wire  [3:0] have;
 wire        gba_have, rumble;
 wire  [3:0] notice;
@@ -233,7 +238,10 @@ nds_system nds
 	.set_turn(status[17:16]),
 	.set_gap(gap),
 	.set_lower(status[14]),
+	.set_center(status[21]),
+	.set_range(status[24:22]),
 	.set_menu(status[3]),
+	.set_lid(status[25]),
 	.ss_save(ss_save),
 	.ss_restore(ss_restore),
 	.ss_slot(ss_slot),

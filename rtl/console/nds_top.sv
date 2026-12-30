@@ -30,6 +30,16 @@ module nds_top #(
 	output logic        sv_wr,      // one clock per word written to save memory
 	output logic [ 2:0] save_type,  // 0 none, 1-4 EEPROM, 5-7 FLASH (nds_cart)
 	input  logic [26:17] nand_base, // the card is NAND flash (nds_nand): where its save starts; 0: it is not
+	// The card's save chip is 8 MiB of FLASH. Its memory is outside, filled before the start: a word, held until
+	// fs_ack; a read's word with it
+	input  logic        flash8,
+	output wire         fs_req,
+	output wire         fs_we,
+	output wire  [22:2] fs_addr,
+	output wire  [ 3:0] fs_be,
+	output wire  [31:0] fs_wdata,
+	input  logic        fs_ack,
+	input  logic [31:0] fs_rdata,
 	// GBA slot (nds_gbaslot): a GBA game, its save already in the VRAM port's memory, or a Rumble Pak
 	input  logic        gba_on,     // a GBA game is in the slot; static while the DS runs
 	output logic        gba_wr,     // one clock per word written to its save
@@ -69,6 +79,7 @@ module nds_top #(
 	input  logic        rtc_valid,  // date and time below are set, and stay
 	input  logic [31:0] rtc_date,   // BCD 0xYYYYMMDD
 	input  logic [31:0] rtc_time,   // BCD 0x00HHMMSS
+	input  logic [31:0] rtc_since,  // seconds that have passed since then
 	// Main RAM (4 MiB) and, from 0x400000 (mr_addr[22]), the 3D engine's polygon store. mr_addr is a word
 	// address. One request at a time (nds_mr_arb): it ends with mr_ack for a write, with its last word for a
 	// read.
@@ -382,6 +393,10 @@ module nds_top #(
 	logic b9_rvalid;
 
 	logic b9_pre;
+	// Asleep (HALTCNT C0h, with the lid closed): until an interrupt wakes the ARM7, the ARM9, the timers, sound and
+	// all that the picture sets off stand still. A save state needs them, so a request for one suspends it.
+	logic asleep;
+	always_ff @(posedge clk) asleep <= !rst && ss_rd[2] && !wake7 && !ss_lid && !ss_rd[4] && !ss_rd[3] && ss_rd[1:0] == 2'd0;
 	cpu_domain u_cpud (
 		.clk,
 		.clk_2x,
@@ -390,7 +405,7 @@ module nds_top #(
 		.cpu_rst (cpu_rst_q),
 		.cpu_rst9(cpu_rst9_q),
 		.cpu_rst7(cpu_rst7_q),
-		.run     ({!dma_busy[1] || lk7, 1'b1}),
+		.run     ({!dma_busy[1] || lk7, !asleep}),
 		.irq     ({irq7, irq9}),
 		.fiq     ({ss_trap, ss_trap}),
 		.wake7,
@@ -1156,9 +1171,10 @@ module nds_top #(
 	logic        sv_gba;  // the save request is the GBA slot's
 	// The card's own save and ROM requests
 	logic k_sv_req, k_sv_we, k_sv_ack;
-	logic [19:2] k_sv_addr;
+	logic [22:2] k_sv_addr;
 	logic [ 3:0] k_sv_be;
 	logic [31:0] k_sv_wdata;
+	assign fs_req = k_sv_req && flash8, fs_we = k_sv_we, fs_addr = k_sv_addr, fs_be = k_sv_be, fs_wdata = k_sv_wdata;
 	logic k_cr_req, k_cr_we, k_cr_ack, k_cr_rvalid;
 	logic [31:4] k_cr_addr;
 	assign sv_wr  = sv_req && sv_we && sv_ack && !sv_gba;
@@ -1212,6 +1228,7 @@ module nds_top #(
 		.nand_base,
 		.nand_save,
 		.save_type (bootctl[6:4]),
+		.flash8,
 		.sv_loaded,
 		.sv_new,
 		.rom_size,
@@ -1244,8 +1261,8 @@ module nds_top #(
 		.sv_addr   (k_sv_addr),
 		.sv_be     (k_sv_be),
 		.sv_wdata  (k_sv_wdata),
-		.sv_ack    (k_sv_ack),
-		.sv_rdata
+		.sv_ack    (flash8 ? fs_ack : k_sv_ack),
+		.sv_rdata  (flash8 ? fs_rdata : sv_rdata)
 	);
 
 	nds_gbaslot u_gba (
@@ -1273,9 +1290,9 @@ module nds_top #(
 		.p_ack   (cr_ack),
 		.p_rvalid(cr_rvalid),
 		.p_rdata (cr_rdata),
-		.cs_req  (k_sv_req),
+		.cs_req  (k_sv_req && !flash8),
 		.cs_we   (k_sv_we),
-		.cs_addr (k_sv_addr),
+		.cs_addr (k_sv_addr[19:2]),
 		.cs_be   (k_sv_be),
 		.cs_wdata(k_sv_wdata),
 		.cs_ack  (k_sv_ack),
@@ -1336,6 +1353,7 @@ module nds_top #(
 		.int_n   (rtc_int_n),
 		.add_we  (rtc_add),
 		.add     (io_wdata),
+		.since   (rtc_since),
 		.adding  (rtc_adding)
 	);
 	always_ff @(posedge clk) rtc_int_q <= rtc_int_n;
@@ -1410,7 +1428,7 @@ module nds_top #(
 
 	// ---------------------------------------------------------------- system blocks
 	wire [31:0] ext9 = {
-		10'd0, gx_irq, 1'b0, cart_irq && !exmem_o7, 6'd0, irq_key9, 9'd0, irq_vct[0], irq_hbl[0], irq_vbl[0]
+		10'd0, gx_irq, 1'b0, cart_irq && !exmem_o7, 6'd0, irq_key9, 9'd0, irq_vct[0] && !asleep, irq_hbl[0] && !asleep, irq_vbl[0] && !asleep
 	};
 
 	nds_wifi u_wifi (
@@ -1460,15 +1478,16 @@ module nds_top #(
 		4'd0,
 		rtc_irq,
 		4'd0,
-		irq_vct[1],
-		irq_hbl[1],
-		irq_vbl[1]
+		irq_vct[1] && !asleep,
+		irq_hbl[1] && !asleep,
+		irq_vbl[1] && !asleep
 	};
 
 	nds_sys u_sys (
 		.clk,
 		.rst,
 		.tick,
+		.asleep,
 		.f1024     (sys_f1024),
 		.mx_sel    (mrx_sel),
 		.mx_req    (mrx_req),
@@ -1485,12 +1504,12 @@ module nds_top #(
 		.io_addr   (io_addr[20:2]),
 		.io_wdata,
 		.io_rdata  (sys_rdata),
-		.dma_trig9 ({1'b0, 1'b0, cart_drq && !exmem_o7, dma_mm, dma_dst, dma_hbl, dma_vbl}),
+		.dma_trig9 ({1'b0, 1'b0, cart_drq && !exmem_o7, {dma_mm, dma_dst, dma_hbl, dma_vbl} & {4{!asleep}}}),
 		.dma_gx_low(gx_dma_low),
 		.hb_regs,
 		.hb_mem,
 		.dma_stop9 ({3'b000, dma_mmstop, dma_dstop, 2'b00}),
-		.dma_trig7 ({1'b0, cart_drq && exmem_o7, dma_vbl}),
+		.dma_trig7 ({1'b0, cart_drq && exmem_o7, dma_vbl && !asleep}),
 		.m_req     (dm_req),
 		.m_we      (dm_we),
 		.m_cpu     (dm_cpu),

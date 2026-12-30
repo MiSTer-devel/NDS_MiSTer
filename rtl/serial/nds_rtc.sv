@@ -30,7 +30,8 @@ module nds_rtc #(
 	output logic [31:0] io_rdata,
 	output logic        int_n,  // the interrupt pin
 	input  logic        add_we,
-	input  logic [31:0] add,    // seconds, below a century
+	input  logic [31:0] add,    // seconds
+	input  logic [31:0] since,  // and the age of the time it was set to, in seconds
 	output logic        adding  // from the clock after add_we until it is done
 );
 	// ---- BCD helpers
@@ -582,7 +583,7 @@ module nds_rtc #(
 			if (!s2[6]) int2 <= 1'b0;
 			if (s2[3:0] == 4'h7 && tick && ph == 5'd0 && div == 20'(PART * 3 / 4)) int1 <= 1'b0;  // after 1/128 s
 			if (add_we) begin
-				left   <= add;
+				left   <= add + since;
 				adding <= 1'b1;
 			end
 			if (k_rel) pend <= 1'b0;

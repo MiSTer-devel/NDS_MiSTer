@@ -8,7 +8,8 @@
 //
 // The left stick is a second D-pad. The cursor lives on the DS's lower screen; the right stick and a mouse move
 // it too. The Touch button, a mouse button and Alt + A put the pen down. With the lower screen hidden there is
-// no cursor and no touch. A tap of Swap Screen stays; held, it shows the other screen until it is let go.
+// no cursor and no touch. With Return to Center the right stick's place is the cursor's, and the middle when it
+// is let go. A tap of Swap Screen stays; held, it shows the other screen until it is let go.
 // When the picture is turned, D-pad and cursor turn with it: up stays up for the player.
 module nds_controls (
 	input  logic        clk,
@@ -23,6 +24,8 @@ module nds_controls (
 	input  logic        set_toggle,  // menu: toggle mode, else both screens
 	input  logic        set_sizes,   // menu: a large and a small screen, when both are shown
 	input  logic        set_lower,   // menu: the lower screen is the primary one
+	input  logic        set_center,  // menu: the cursor goes back to the middle with the stick
+	input  logic [ 2:0] set_range,   // menu: how far it goes then: 100, 125, 150, 175, 200 %
 	output logic        toggle,
 	output logic        lower,       // left, or shown in toggle mode, or the large one
 	output logic [11:0] keys,        // the DS's: A B Select Start Right Left Up Down R L X Y
@@ -56,10 +59,15 @@ module nds_controls (
 	logic [11:0] taken;
 	wire  [11:0] game = btn & ~taken & (alt ? ~SHIFTED : 12'hFFF);
 	wire  [11:0] extra = alt ? btn & SHIFTED : 12'd0;
-	wire         p_swap = joy[13] || extra[7];
-	wire         p_mode = joy[14] || extra[10];
+	// An analog trigger near its threshold comes and goes. A screen button counts as let go when it has been up for
+	// five frames, so each press works once.
+	localparam logic [2:0] UP = 3'd5;
+	logic [ 2:0] up_swap, up_mode;  // frames still to go
+	wire         r_swap = joy[13] || extra[7], r_mode = joy[14] || extra[10];
+	wire         p_swap = r_swap || up_swap != 3'd0;
+	wire         p_mode = r_mode || up_mode != 3'd0;
 	logic        swap_q, mode_q, flip_mode, flip_scr, set_t, set_s, set_l;
-	localparam logic [4:0] PEEK = 5'd20;  // frames, a third of a second: from here on it is held, not tapped
+	localparam logic [4:0] PEEK = 5'd25;  // frames, a third of a second and UP: from here on it is held, not tapped
 	logic [ 4:0] held;
 	logic        swapped;                  // by the press that still lasts
 	wire         seen = !toggle || lower;  // the lower screen shows
@@ -92,11 +100,36 @@ module nds_controls (
 		on_y = turn[0] ? a : turn[1] ? -a : d;
 	endfunction
 	wire signed [12:0] rx = push(stick[7:0]), ry = push(stick[15:8]);
-	wire signed [12:0] sx = on_x(rx, ry) + (extra[0] ? 13'sd32 : 13'sd0) - (extra[1] ? 13'sd32 : 13'sd0);
-	wire signed [12:0] sy = on_y(rx, ry) + (extra[2] ? 13'sd32 : 13'sd0) - (extra[3] ? 13'sd32 : 13'sd0);
+	wire signed [12:0] sx = (set_center ? 13'sd0 : on_x(rx, ry)) + (extra[0] ? 13'sd32 : 13'sd0) - (extra[1] ? 13'sd32 : 13'sd0);
+	wire signed [12:0] sy = (set_center ? 13'sd0 : on_y(rx, ry)) + (extra[2] ? 13'sd32 : 13'sd0) - (extra[3] ? 13'sd32 : 13'sd0);
 	wire signed [12:0] ma = {{1{mouse[4]}}, mouse[15:8], 4'd0};
 	wire signed [12:0] md = -$signed({{1{mouse[5]}}, mouse[23:16], 4'd0});
 	wire signed [12:0] mx = on_x(ma, md), my = on_y(ma, md);
+	// Return to Center: a pushed stick is worth 115, and at 100 % that is the edge of the screen
+	logic signed [ 6:0] kx, ky;
+	always_comb
+		case (set_range)
+			3'd0:    {kx, ky} = {7'sd18, 7'sd14};
+			3'd1:    {kx, ky} = {7'sd23, 7'sd17};
+			3'd2:    {kx, ky} = {7'sd27, 7'sd20};
+			3'd3:    {kx, ky} = {7'sd32, 7'sd24};
+			default: {kx, ky} = {7'sd36, 7'sd27};
+		endcase
+	wire               push_on = rx != 13'sd0 || ry != 13'sd0;
+	logic              push_q;  // in the last frame
+	logic signed [ 7:0] ax_q, ay_q;
+	(* multstyle = "logic" *) logic signed [14:0] cx, cy;  // from the middle
+	always_ff @(posedge clk) begin
+		ax_q <= 8'(on_x(rx, ry));
+		ay_q <= 8'(on_y(rx, ry));
+		cx   <= ax_q * kx;
+		cy   <= ay_q * ky;
+	end
+	function automatic logic [11:0] place(input logic signed [14:0] d, input logic [11:0] mid, input logic [11:0] top);
+		logic signed [15:0] s;
+		s     = 16'(d) + $signed({4'b0000, mid});
+		place = s < 0 ? 12'd0 : s > $signed({4'b0000, top}) ? top : s[11:0];
+	endfunction
 	wire               touch = joy[12] || m_btn || extra[4];
 	assign cur_x  = px[11:4];
 	assign cur_y  = py[11:4];
@@ -106,6 +139,10 @@ module nds_controls (
 		taken  <= btn & (taken | extra);
 		swap_q <= p_swap;
 		mode_q <= p_mode;
+		if (r_swap) up_swap <= UP;
+		else if (frame && up_swap != 3'd0) up_swap <= up_swap - 3'd1;
+		if (r_mode) up_mode <= UP;
+		else if (frame && up_mode != 3'd0) up_mode <= up_mode - 3'd1;
 		if (frame && held != PEEK) held <= held + 5'd1;
 		if (p_swap && !swap_q && (toggle || set_sizes)) begin
 			flip_scr <= !flip_scr;
@@ -124,7 +161,12 @@ module nds_controls (
 			px <= move(px, sx, MAX_X);
 			py <= move(py, sy, MAX_Y);
 			if (show != 8'd0) show <= show - 8'd1;
-			if (sx != 13'sd0 || sy != 13'sd0 || touch || alt) show <= 8'd180;
+			push_q <= push_on;
+			if (set_center && (push_on || push_q)) begin
+				px <= place(cx, {8'd128, 4'd0}, MAX_X);
+				py <= place(cy, {8'd96, 4'd0}, MAX_Y);
+			end
+			if (sx != 13'sd0 || sy != 13'sd0 || push_on || touch || alt) show <= 8'd180;
 		end else if (m_t != mouse[24]) begin
 			m_btn <= |mouse[1:0];  // a PlayStation touchpad clicks with the right button
 			px    <= move(px, mx, MAX_X);
@@ -134,6 +176,7 @@ module nds_controls (
 		if (rst) begin
 			{flip_mode, flip_scr, m_btn} <= 3'd0;
 			{swapped, held}              <= 6'd0;
+			{up_swap, up_mode}           <= 6'd0;
 			taken                        <= 12'd0;
 			px                                <= {8'd128, 4'd0};
 			py                                <= {8'd96, 4'd0};

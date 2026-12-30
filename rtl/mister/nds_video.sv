@@ -89,7 +89,7 @@ module nds_video (
 	logic [2:0] ce_d;
 	logic [1:0] in_d;
 	logic       on_cur, scr_q;
-	logic [7:0] dx, dy;
+	logic [8:0] dx, dy;  // from the cursor's upper left corner
 	always_ff @(posedge clk) begin
 		ce_d <= {ce_d[1:0], 1'b0};
 		in_d <= {in_d[0], !x[9]};
@@ -104,11 +104,11 @@ module nds_video (
 			ce_d[0] <= 1'b1;
 		end
 		// the cursor: a cross of 9 pixels with an open centre, filled while it touches
-		dx     <= px - cur_x + 8'd4;
-		dy     <= v[7:0] - cur_y + 8'd4;
+		dx     <= {1'b0, px} - {1'b0, cur_x} + 9'd4;
+		dy     <= {1'b0, v[7:0]} - {1'b0, cur_y} + 9'd4;
 		scr_q  <= scr;
-		on_cur <= cur_on && scr_q && ((dx == 8'd4 && dy < 8'd9) || (dy == 8'd4 && dx < 8'd9) ||
-			(cur_down && dx > 8'd1 && dx < 8'd7 && dy > 8'd1 && dy < 8'd7)) && (cur_down || dx != 8'd4 || dy != 8'd4);
+		on_cur <= cur_on && scr_q && ((dx == 9'd4 && dy < 9'd9) || (dy == 9'd4 && dx < 9'd9) ||
+			(cur_down && dx > 9'd1 && dx < 9'd7 && dy > 9'd1 && dy < 9'd7)) && (cur_down || dx != 9'd4 || dy != 9'd4);
 		ce_pixel <= ce_d[2];
 		if (ce_d[2]) begin
 			hb <= !in_d[1];

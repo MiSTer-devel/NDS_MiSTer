@@ -3,7 +3,8 @@
 //
 //   file             kept in                       at most
 //   0  save          SDRAM, save memory            1 MiB
-//      or, NAND      DDR3, from 0x3D000000         16 MiB; what the file does not fill is blank
+//      or, NAND      DDR3, from 0x3D000000         16 MiB; what the file does not fill is blank. An 8 MiB save
+//                                                  chip too, as a card with nand_base 390h
 //   1  firmware      DDR3                          256 KiB
 //   2  GBA save      SDRAM, below save memory      128 KiB; what the file does not fill is blank
 //
@@ -220,6 +221,8 @@ module nds_images #(
 				// the header says where the settings are, and names the firmware "MAC"
 				if (f[0] && at == 12'd0 && m_addr[8:2] == 7'd8) fw_blank <= m_wdata[15:0] == '0 || m_wdata[15:0] == '1;
 				if (f[0] && at == 12'd0 && m_addr[8:2] == 7'd2) fw_code <= m_wdata[23:0] == 24'h43414D;
+				// settings of an older core, without the WiFi part
+				if (f[0] && at == 12'd0 && m_addr[8:2] == 7'd11 && &m_wdata && !fw_code) fw_blank <= 1'b1;
 			end else if (n_done) begin
 				at <= at + 12'd1;
 				if (big ? at_end || {{1'b0, at} + 13'd1, 12'd0} >= nd_size : at + 12'd1 == blocks[f]) begin

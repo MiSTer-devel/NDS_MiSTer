@@ -15,8 +15,8 @@
 //
 // For 0 <= W < 2^24 and |X|, |Y|, |Z| <= W, one product and one division a coordinate give the DS's results:
 //   FX = ((X + W) * vp4 / 2W + vp0) & 1FF,  FY = ((W - Y) * vp5 / 2W + vp3) & FF
-//   z = (|Z| << 14) / W, placed around 3FFFh / 4000h
-// with the operands halved for W > FFFFh. X and Y take 9 quotient bits, three a clock; z 18, the low 15 kept.
+//   z = ((Z << 17) / W + 2^17) * 7FFFh >> 18, the division cut toward 0
+// with the operands halved for W > FFFFh. X and Y take 9 quotient bits, three a clock; z 19.
 // The viewport words are vp0, vp3 + vp5, vp4 and -vp5.
 //
 // It also divides for the clip unit (dv_*).
@@ -316,11 +316,12 @@ module gpu3d_gxfin #(
 	logic [ 5:0] n0;
 	logic [ 3:0] n1;
 	logic        odr;
-	logic [15:1] t;
+	logic [16:1] t;
 	logic        fb;
 	logic        d_own;
 
-	wire         t0 = n0_v && !fb && !t[12] && !(t[13] && wbuf) && !t[14] && !t[15] && !d_own;
+	// The next vertex needs the rows from its clock 4 on, and the store at 0, 1 and 3.
+	wire         t0 = n0_v && !fb && !d_own && (wbuf ? !(|t[15:12]) : !t[11] && !t[13] && !t[15] && !t[16]);
 
 	wire         n0f = !n0_v || t[4];
 	always_ff @(posedge clk) begin
@@ -335,7 +336,7 @@ module gpu3d_gxfin #(
 		end else begin
 			if (n0f) n0_v <= n1_v || ev || odr;
 			n1_v <= n0f ? n1_v && ev : n1_v || ev;
-			t    <= {t[14:1], t0};
+			t    <= {t[15:1], t0};
 			fb   <= t0 || fb && !t[10];
 			if (ev) cur[wa2[6:4]] <= !cur[wa2[6:4]];
 		end
@@ -358,8 +359,8 @@ module gpu3d_gxfin #(
 	// The finisher, by clock:
 	//    0 W's address      4 X 1, Y into the DSP   8 Y 2                  12 Z 4
 	//    1 X's              5 X 2                   9 Y 3 and Z 1, W > zdl 13 Z 5; W-buffer z written
-	//    2 X into the DSP   6 X 3, Z's address     10 Z 2, FY written      14 Z 6
-	//    3 X * vp4, Y's     7 Y 1, Z into it, FX   11 Z 3                  15 z written
+	//    2 X into the DSP   6 X 3, Z's address     10 Z 2, FY written      14, 15 Z 6, 7
+	//    3 X * vp4, Y's     7 Y 1, Z into it, FX   11 Z 3                  16 z written
 	// W is kept twice: d1 for the DSP, d for the divider rows and results.
 	logic [5:0] fg;
 	logic       fa;
@@ -386,7 +387,7 @@ module gpu3d_gxfin #(
 		.p
 	);
 
-	// Three non-restoring divider rows a clock: X nine steps, Y eight, Z sixteen. pr holds the top of the
+	// Three non-restoring divider rows a clock: X nine steps, Y eight, Z nineteen. pr holds the top of the
 	// product for the first step, and is 0 otherwise; sr feeds the bits below, one a step.
 	logic zph;
 	logic [RW-1:0] r;
@@ -413,8 +414,7 @@ module gpu3d_gxfin #(
 	wire [RW:0] r3 = {a3, 1'b1} + {dz ^ {RW{!gz}}, !gz};
 	wire g3 = r3[RW];
 
-	// The result adder: FX = q + vp0, FY = q / 2 + (vp3 + vp5), z = q - 1 or ~q, the W-buffer's z, 0 for W =
-	// 0; also W > zdl.
+	// The result adder: FX = q + vp0, FY = q / 2 + (vp3 + vp5), the W-buffer's z, 0 for W = 0; also W > zdl.
 	logic [3:0] hf;
 	wire o_n = wz && (t[7] || t[10]);
 	wire o_c = t[9] || t[13] || o_n;
@@ -425,10 +425,21 @@ module gpu3d_gxfin #(
 		oc = {15{t[9]}} & ~zdl;
 		if (t[7] && !wz) oc[7:0] = vp0;
 		if (t[10] && !wz) oc[8:1] = cy;
-		oa        = o_c ? oc : q[14:0] ^ {15{t[15] && zn}};
-		ob        = o_c ? d[23:9] : t[15] ? (zn ? 15'd0 : {!hf[1], 14'h3FFF}) : oc;
+		oa        = o_c ? oc : q[14:0];
+		ob        = o_c ? d[23:9] : oc;
 		{gt, sum} = {1'b0, oa} + {1'b0, ob};
 	end
+
+	// The Z-buffer's z = u * 7FFFh >> 18, which is u less u / 2^15 rounded up, / 8. For Z >= 0 u is q; for Z < 0
+	// it is 2^18 - q[17:0] (the first step has set bit 18).
+	logic [ 4:0] zk;
+	logic [17:0] zq;
+	always_comb begin
+		if (zn) zk = {2'b0, q[17:15]} - 5'd7;
+		else zk = -({1'b0, q[18:15]} + 5'(|q[14:0]));
+		zq = (q[17:0] ^ {18{zn}}) + 18'($signed(zk));
+	end
+	wire [14:0] z_o = hf[1] ? 15'h3FFF : zq[17:3];
 	wire [5:1] nb = {d[23:20] != 0, d[19:16] != 0, d[15:12] != 0, d[11:8] != 0, d[7:4] != 0};
 	wire       dvg;
 	always_ff @(posedge clk) begin
@@ -443,7 +454,7 @@ module gpu3d_gxfin #(
 			wz  <= d1 == 24'd0 && !dvg;
 		end
 		if (t[7]) zn <= c[24];
-		zph <= t[9] || zph && !t[14];
+		zph <= t[9] || zph && !(wbuf && t[14] || t[15]);  // (wbuf may change on the way)
 		r   <= pl ? '0 : dvg ? RW'(dv_n[32:2]) : r3[RW:1];
 
 		pr  <= pl ? {p[34], p[33] && !t[3], p[32:9]} : '0;
@@ -464,7 +475,7 @@ module gpu3d_gxfin #(
 	assign dv_q    = q[31:0];
 	always_ff @(posedge clk) begin
 
-		rbz   <= t0 || |t[11:1] || |t[13:12];
+		rbz   <= t0 || |t[14:1];
 
 		d_own <= !rst && (dv_go || dv_req || (dst ? !take : d_own));
 		dst   <= !rst && (dv_go || dst && !take);
@@ -472,7 +483,7 @@ module gpu3d_gxfin #(
 	end
 
 	// Store port B
-	wire f_w = t[7] || t[10] || t[13] && wbuf || t[15] && !wbuf;
+	wire f_w = t[7] || t[10] || t[13] && wbuf || t[16] && !wbuf;
 	wire f_b = t0 || t[1] || t[3] || t[6] || f_w;
 	logic b_is, p_is;
 	logic [1:0] rs;
@@ -481,10 +492,10 @@ module gpu3d_gxfin #(
 	assign b_adr = {t0 || t[1] || t[3] ? n0 : f_b ? fg : lq, f_b ? f_l : p1_w ? p_l : 3'd7};
 	assign b_wl  = {t[10], t[7]};
 
-	assign b_wh  = {2{t[10] || t[13] && wbuf || t[15] && !wbuf}};
+	assign b_wh  = {2{t[10] || t[13] && wbuf || t[16] && !wbuf}};
 
 	assign b_dl  = {nb[5:4], sum[8:1], nb[1], sum[8:0]};
-	assign b_dh  = {hf[3:2], sum, hf[1:0], 1'b0};
+	assign b_dh  = {hf[3:2], t[16] ? z_o : sum, hf[1:0], 1'b0};
 
 	// Phase 0: bounds and sort key.
 	logic p0, p1, fin, pend, bon, odp, kw;

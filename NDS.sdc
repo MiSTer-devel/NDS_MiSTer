@@ -14,6 +14,4 @@ if {$::quartus(nameofexecutable) eq "quartus_fit"} {
 	set_max_delay -from [get_registers {emu|sd_dq_i[*]}] -to [get_registers {emu|nds|u_sdram|dq_q[*]}] 5.6
 	# Data from the early clock must hold until the main clock's edge 1.55 ns later; a little more is asked for.
 	set_clock_uncertainty -add -hold -from [get_clocks $clk_sys_e] -to [get_clocks $clk_sys] 0.10
-	# Small memories next to their registers can miss hold by a few hundredths.
-	set_clock_uncertainty -add -hold -from [get_clocks $clk_sys] -to [get_clocks $clk_sys] 0.06
 }
