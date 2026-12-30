@@ -33,6 +33,7 @@ localparam CONF_STR = {
 	"D2P1O[15],Sizes,Equal,Large & Small;",
 	"P1O[14],Primary Screen,Top,Bottom;",
 	"P1O[17:16],Rotation,None,Left,Right;",
+	"D4P1O[27],Rotate Controls,On,Off;",
 	"D2P1O[20:18],Gap,None,8 Pixels,16 Pixels,24 Pixels,48 Pixels,64 Pixels,96 Pixels;",
 	"P2,Audio & Video;",
 	"P2-;",
@@ -43,6 +44,7 @@ localparam CONF_STR = {
 	"P2O[13:12],Stereo Mix,None,25%,50%,100%;",
 	"P6,Touch;",
 	"P6-;",
+	"P6O[26],Touch Stick,Right,Left;",
 	"P6O[21],Return to Center,Off,On;",
 	"D3P6O[24:22],Stick Range,100%,125%,150%,175%,200%;",
 	"P3,Save States;",
@@ -137,7 +139,7 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(3), .WIDE(1)) hps_io
 	.status(status),
 	.status_in('0),
 	.status_set(1'b0),
-	.status_menumask({12'd0, ~status[21], status[2], gba_have, have[3]}),  // 0: a game is loaded, 1: a GBA game too, 2: one screen each, 3: no Return to Center
+	.status_menumask({11'd0, status[17:16] == 2'd0, ~status[21], status[2], gba_have, have[3]}),  // 0: a game is loaded, 1: a GBA game too, 2: one screen each, 3: no Return to Center, 4: no Rotation
 	.buttons(buttons),
 	.info_req(|notice),
 	.info({4'd0, notice}),
@@ -236,6 +238,7 @@ nds_system nds
 	.set_dual(status[2:1] == 2'd3),
 	.set_sizes(status[15]),
 	.set_turn(status[17:16]),
+	.set_upright(status[27]),
 	.set_gap(gap),
 	.set_lower(status[14]),
 	.set_center(status[21]),
@@ -246,8 +249,8 @@ nds_system nds
 	.ss_restore(ss_restore),
 	.ss_slot(ss_slot),
 	.joy(joystick_0),
-	.stick(joystick_r_analog_0),
-	.stick_pad(joystick_l_analog_0),
+	.stick(status[26] ? joystick_l_analog_0 : joystick_r_analog_0),
+	.stick_pad(status[26] ? joystick_r_analog_0 : joystick_l_analog_0),
 	.mouse(ps2_mouse),
 	.rtc(rtc),
 

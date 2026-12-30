@@ -1,18 +1,16 @@
 // One polygon edge at line y, as the DS sets it up: the slope (X-major or Y-major, x at y) and W, Z, colour
 // and texture coordinates interpolated along the edge. gpu3d_front uses two instances as a pipeline: STAGE 1
-// walks the vertices and forms the slope, x and the perspective factor's operands, and hands over (ho) to
-// STAGE 2, which interpolates. STAGE 0 is both in one. A polygon takes the left slope (side 0) and the right
-// one (side 1). One 27x27 multiplier, a reciprocal ROM for (1<<18)/ylen and (1<<22)/ylen, and a divider
-// shared with the span stage for the perspective factor and the antialias coverage step.
+// walks the vertices and forms the slope, x and the factors along the edge, and hands over (ho) to STAGE 2,
+// which interpolates. A polygon takes the left slope (side 0) and the right one (side 1). One 27x27
+// multiplier, a reciprocal ROM for (1<<18)/ylen and (1<<22)/ylen, and a divider shared with the span stage
+// for the perspective factor and the antialias coverage step.
 module gpu3d_edge #(
-	parameter bit DS_LIN17 = 1'b1,
-	parameter int STAGE    = 0,
-	parameter bit WL0      = 0,
-	parameter bit PFE      = 0,
-	parameter int HW       = 432,
-	parameter int BKW      = 2,
-	parameter bit TOONR    = 1'b1,
-	parameter bit YNW      = 1'b1
+	parameter int STAGE = 1,
+	parameter bit WL0   = 0,
+	parameter bit PFE   = 0,
+	parameter int HW    = 432,
+	parameter int BKW   = 2,
+	parameter bit YNW   = 1'b1
 ) (
 	input  logic            clk,
 	input  logic            rst,
@@ -194,13 +192,8 @@ module gpu3d_edge #(
 		X_F,
 		X_G,
 		X_H,
-		X_Z,
-		X_Z1,
-		X_Z2,
-		X_Z3,
 		X_YF,
 		X_IP,
-		X_IL,
 		X_FIN,
 		X_HO,
 		X_BW,
@@ -216,7 +209,7 @@ module gpu3d_edge #(
 	assign y_delta  = 9'(v_y(vm_rdata)) - 9'(v_y(va));
 	assign rom_n    = {y_delta == 0, y_delta};
 	assign rom_take = xs == X_L2;
-	// STAGE 1 never reaches X_Z .. X_IL, X_FIN or X_BW .. X_BL2, and STAGE 2 never reaches X_WALK .. X_H or
+	// STAGE 1 never reaches X_YF, X_IP, X_FIN or X_BW .. X_BL2, and STAGE 2 never reaches X_WALK .. X_H or
 	// X_HO: those case arms are gated by STAGE so synthesis drops the datapath from the half that never runs
 	// it.
 
@@ -263,42 +256,53 @@ module gpu3d_edge #(
 
 	wire         lf_pend = 1'b0;
 
+	// The table's 2^37 / ylen in two halves, times ix: together the linear factor, the upper alone the depth's
 	logic [17:0] lf;  // floor((ix << 17) / ylen)
+	logic [ 9:0] zf;  // DS, Z-buffer: ix * floor(2^18 / ylen) >> 9
+	wire  [28:0] lf_hi = ixp * lr_qr[37:19], lf_lo = ixp * lr_qr[18:0];
+	wire  [18:0] lf_sum = lf_hi[18:0] + 19'(lf_lo[28:19]);
 
 	logic [31:0] t_den1;
 	logic [ 9:0] yf;
 	logic [22:0] xrecip;
-	logic [26:0] r26;
 
-	// |z1 - z0|, normalised in X_Z1
 	logic        cov_pend;
-	// interpolation loop: item k issued this clock, item k-1 collected
+	// interpolation: item it_n issued this clock (it_go), the one before multiplied (c_*), the one before that
+	// written (c2_*, pw); k is the next of items 0 to 5
 	logic [ 3:0] k;
+	logic        z_go;  // the first clock of X_YF: the depth is issued
 	logic c_v, c_direct, c2_v, c2_direct, c_lsh;
-	logic [1:0] c_tb, c2_tb;  // a texcoord item's rounding
+	logic c_snap, c2_snap;  // a linear texture coordinate that rises from an even start
+	logic c_near, c2_near;  // W to the nearest
+	logic c_fall, c2_fall;
 	logic c2_lsh;  // the item's shift, one stage on
 	logic [3:0] c_k, c2_k;
 	logic [24:0] c_base, c2_base;
 
-	// Item k along Y: 0 W, 1-5 r g b s t, 6 Z (W-buffer only), 7 red from the vertex colours without their
-	// 0xF fill (toon polygons: the DS takes the toon index from it). it_a, it_b are item k's end values,
-	// loaded into iab by every assignment to k (timing).
+	// Item k along Y: 0 W, 1-5 r g b s t, 6 the Z-buffer's depth (the W-buffer's is W). Red is the toon red in
+	// toon polygons. it_a, it_b are the item's end values, loaded into iab a clock ahead (timing).
 	logic signed [24:0] it_a, it_b;
 	logic [49:0] iab;
 	logic [15:0] hand_w0, hand_w1;
 	wire [15:0] edge_w0 = PACK_VTX ? hand_w0 : v_w(va);
 	wire [15:0] edge_w1 = PACK_VTX ? hand_w1 : v_w(vb);
+	// a toon polygon's red: 5 bits, then the light's 4 fraction bits, which travel in green's place
+	function automatic [8:0] v_lit(input [115:0] v);
+		v_lit = {v[65:61], v[73:70]};
+	endfunction
 	function automatic [49:0] sel_ab(input [3:0] kv);
 		if (kv == 4'd0) sel_ab = {25'(edge_w0), 25'(edge_w1)};
 		else if (kv == 4'd6) sel_ab = {25'(v_z(va)), 25'(v_z(vb))};
-		else if (kv == 4'd7 || (kv == 4'd1 && toon_e))
-			sel_ab = {25'(v_a(va, 3'd0) & ~17'hF), 25'(v_a(vb, 3'd0) & ~17'hF)};
+		else if (kv == 4'd1 && toon_e)
+			sel_ab = {25'(v_lit(va)), 25'(v_lit(vb))};
 		else sel_ab = {25'(v_a(va, 3'(kv - 4'd1))), 25'(v_a(vb, 3'(kv - 4'd1)))};
 	endfunction
+	// W is constant on a linear edge, but for one with W of 8000h and more, whose upper bytes are equal
+	wire       w_const = lin && !wbuf_e && !edge_w0[15] && !edge_w1[15];
 	// in stage 2 every iab load is sel_ab of the k being loaded, so one selector serves all
-	wire [3:0] k_ip_n = (k == 4'd5 && !wbuf_e) ? 4'd7 : k + 4'd1;
-
-	wire [3:0] k_ld = (xs == X_IP) ? k_ip_n : (lin ? ((wbuf_e && !DS_LIN17) ? 4'd6 : 4'd1) : 4'd0);
+	wire [3:0] k_ld = xs == X_IP ? k + 4'd1 : xs == X_YF ? {3'd0, w_const} : 4'd6;
+	wire [3:0] it_n = xs == X_IP ? k : 4'd6;  // the item in iab
+	wire       it_go = xs == X_IP ? k <= 4'd5 : z_go && !wbuf_e;
 
 	assign it_a = iab[49:25];
 	assign it_b = iab[24:0];
@@ -332,22 +336,18 @@ module gpu3d_edge #(
 			assign m_p = m_a * m_b;
 		end
 	endgenerate
-	wire it_lt = it_a < it_b;
-	wire [24:0] it_d = it_lt ? 25'(it_b - it_a) : 25'(it_a - it_b);
-	wire it_lsh = lin && k != 4'd6;
-	wire [17:0]
-		it_pf = it_lsh ? (it_lt ? lf : 18'h20000 - lf) : 18'(it_lt ? {1'b0, yf} : 11'd512 - {1'b0, yf});
+	wire it_fall = it_b < it_a;
+	wire it_lsh = lin && it_n != 4'd6;
+	wire [9:0] it_f = it_n == 4'd6 ? zf : yf;
 	// With delta = right - left the ascending fraction works for both orientations. A signed weight covers a
 	// fraction outside the edge, where an 18-bit complement would wrap.
-	wire [17:0] it_asc = it_lsh ? lf : {8'd0, yf};
-	wire it_over = it_lsh ? lf[17] && (|lf[16:0]) : yf[9] && (|yf[8:0]);
-	wire [18:0] it_signed = {it_b < it_a && it_over, it_asc};
-
-	wire it_dir = (ylen == 0) || (it_a == it_b);
+	wire [17:0] it_asc = it_lsh ? lf : {8'd0, it_f};
+	wire it_over = it_lsh ? lf[17] && (|lf[16:0]) : it_f[9] && (|it_f[8:0]);
+	wire [18:0] it_signed = {it_fall && it_over, it_asc};
 
 	// STAGE 1 -> 2 handover: {bank, cur, nxt (stage 2 reads the vertices), ix, ylen, xlen, xmaj, lin,
-	// need_lf, yf_pend, yf, lf, xrecip, r26, inc, neg, dx, xval, vbx, wbuf, aa, toon}, then the two vertex Ws
-	localparam int HU = BKW + 8 + 10 + 8 + 10 + 1 + 1 + 1 + 1 + 10 + 18 + 23 + 27 + 27 + 1 + 32 + 10 + 9 + 3;
+	// need_lf, yf_pend, yf, lf, xrecip, zf, inc, neg, dx, xval, vbx, wbuf, aa, toon}, then the two vertex Ws
+	localparam int HU = BKW + 8 + 10 + 8 + 10 + 1 + 1 + 1 + 1 + 10 + 18 + 23 + 10 + 27 + 1 + 32 + 10 + 9 + 3;
 	wire [HU-1:0] ho_control = {
 		sbank,
 		cur,
@@ -362,7 +362,7 @@ module gpu3d_edge #(
 		yf,
 		lf,
 		xrecip,
-		r26,
+		zf,
 		inc,
 		neg,
 		dx,
@@ -437,27 +437,21 @@ module gpu3d_edge #(
 		pw = 1'b0;
 		pk = '0;
 		pv = '0;
-		if (!rst)
-			case (xs)
-				// item k-2 of X_IP: its product is m_pr, shifted by 17 (linear) or 9
-				X_IP:
-				if (STAGE != 1 && c2_v) begin
-					logic [24:0] p9;
-					logic [25:0] ps;
-					p9 = c2_lsh ? 25'(m_pr >> 17) : 25'(m_pr >> 9);
-					pw = 1'b1;
-					pk = c2_k;
-					// base + p9 + the texcoord rounding bit (+ 2000h with far ends, else + B00h, before the
-					// shift) as one two-operand adder: the bit is the carry in
-
-					ps = {c2_base, 1'b1} + {p9, c2_tb[0] && (&m_pr[16:13]) &&
-						(c2_tb[1] || m_pr[12] && (m_pr[11] || m_pr[10] && |m_pr[9:8]))};
-
-					pv = c2_direct ? c2_base : ps[25:1];
-				end
-				X_IL:    ;
-				default: ;
-			endcase
+		if (STAGE == 2 && c2_v) begin
+			logic [24:0] p9;
+			logic [25:0] ps;
+			logic        up;
+			// the product is m_pr, shifted by 17 (linear) or 9
+			p9 = c2_lsh ? 25'(m_pr >> 17) : 25'(m_pr >> 9);
+			pw = 1'b1;
+			pk = c2_k;
+			// DS: a texture coordinate's way goes up to a whole number of texels (16 units) from less than 1/16
+			// unit below it; the way of the Z-buffer's W goes to the nearest, a half away from the upper vertex
+			up = c2_snap && (&m_pr[20:13]) || c2_near && m_pr[8] && (!c2_fall || (|m_pr[7:0]));
+			// base + p9 + up as one two-operand adder: up is the carry in
+			ps = {c2_base, 1'b1} + {p9, up};
+			pv = c2_direct ? c2_base : ps[25:1];
+		end
 	end
 	assign it_we = pw;
 	assign it_k  = pk;
@@ -466,6 +460,23 @@ module gpu3d_edge #(
 	always_ff @(posedge clk) begin
 		dv_start <= 1'b0;
 		m_pr     <= m_p;
+		if (STAGE == 2) begin
+			z_go     <= 1'b0;
+			iab      <= sel_ab(k_ld);
+			c_v      <= !rst && it_go;
+			c_k      <= it_n;
+			m_a      <= 27'(it_b);
+			m_b      <= 27'(it_signed);
+			c_base   <= it_a;
+			c_direct <= ylen == 0;
+			c_lsh    <= it_lsh;
+			c_fall   <= it_fall;
+			c_snap   <= it_lsh && (it_n == 4'd4 || it_n == 4'd5) && !it_a[0] && !it_fall;
+			c_near   <= it_n == 4'd0 && !wbuf_e && !it_lsh;
+			c2_v     <= !rst && c_v;
+			{c2_k, c2_base, c2_direct, c2_lsh, c2_fall, c2_snap, c2_near} <=
+				{c_k, c_base, c_direct, c_lsh, c_fall, c_snap, c_near};
+		end
 		// The x at y, a clock after X_E from its registered dx: nothing reads xval before the edge is done,
 		// and dx, va, neg and the limits hold until the next edge.
 		xv_go    <= 1'b0;
@@ -500,14 +511,15 @@ module gpu3d_edge #(
 						end
 						// inc, neg, dx, xval, vbx are kept here until the next edge is taken (gpu3d_front
 						// reads them)
-						{b_idx, ix_q, ylen, xlen, xmaj, lin, need_lf_q, yf_pend, yf, lf, xrecip, r26, inc,
+						{b_idx, ix_q, ylen, xlen, xmaj, lin, need_lf_q, yf_pend, yf, lf, xrecip, zf, inc,
 						 neg, dx, xval, vbx, l_wbuf, l_aa, l_toon} <= hi_u;
+						z_go <= 1'b1;
 						// PFE: the edge arrives prefetched and goes straight on. Stage 1 presents an edge
 						// (pfo_v) from its vertex reads on, and stage 2 starts the prefetch in its first free
 						// clock, which ends before the take.
 						if (PFE) begin
 							pf_ok <= 1'b0;
-							xs    <= X_Z;
+							xs    <= X_YF;
 						end else xs <= X_BW;
 					end
 				end else if (start) begin
@@ -572,7 +584,6 @@ module gpu3d_edge #(
 					sp      <= ylen == 0 || ({2'b0, ylen} == xlen && xlen != 10'd1);
 					inc_sp1 <= ylen != 0;
 					// (1<<18)/ylen and (1<<22)/ylen from the table
-					r26     <= rom_q;
 					xrecip  <= (ylen != 0 && !wbuf_e) ? 23'(rom_q >> 4) : 23'd0;
 					// xlen is 1 for a coincident edge, but its distance is zero in the slope
 
@@ -655,12 +666,12 @@ module gpu3d_edge #(
 
 						yf_pend   <= 1'b0;
 						need_lf_q <= 1'b0;
-						// floor((ix << 17) / ylen) from the table, every edge
-						lf        <= 18'((48'(ixp) * 48'(lr_qr)) >> 20);
+						lf        <= lf_sum[18:1];
+						zf        <= lf_hi[18:9];
 
 						m_a       <= 27'(ixc);
 						m_b       <= 27'(n0);
-						xs        <= ny ? X_F : (STAGE == 1) ? X_HO : X_Z;
+						xs        <= ny ? X_F : X_HO;
 					end
 				end
 				// perspective factor: num = (x * w0n) << 9, den = x * w0x + (xdiff - x) * w1x
@@ -692,62 +703,10 @@ module gpu3d_edge #(
 							dv_den   <= den[24:0];
 							yf_pend  <= 1'b1;
 						end
-						if (STAGE == 1) begin
-							// the edge goes to stage 2 (ho is read the next clock, when yf / yf_pend are set)
-							ho_valid <= 1'b1;
-							busy     <= 1'b0;
-							xs       <= X_IDLE;
-						end else xs <= X_Z;
-					end
-				end
-				// Z along Y. DS, Z-buffer: whole steps from the upper vertex, the difference times 2^17 / ylen, >> 17
-				// and without the lowest 3 bits
-				X_Z:
-				if (STAGE != 1) begin
-					logic [23:0] z0, z1, dz;
-
-					z0 = v_z(va);
-					z1 = v_z(vb);
-					if (STAGE2_PRE_SUB) begin
-						m_a    <= 27'(z1);
-						m_b    <= 27'(r26 >> 9);
-						c_base <= 25'(z0);
-					end else begin
-						dz = (z0 < z1) ? z1 - z0 : z0 - z1;
-
-						m_b <= 27'((z0 < z1) ? ix : 10'({2'b0, ylen} - ix));
-						begin
-							m_a <= 27'(dz);
-							m_b <= 27'((z0 < z1) ? lf : 18'h20000 - lf);
-						end
-					end
-					if (wbuf_e) xs <= X_YF;  // W-buffer: Z is perspective
-					else if (ylen == 0 || z0 == z1) begin
-						z  <= z0;
-						xs <= X_YF;
-					end else xs <= X_Z3;
-				end
-				X_Z1:    xs <= X_Z2;
-				X_Z2:
-				if (STAGE != 1) begin
-					z  <= v_z(va) + {m_pr[20:0], 3'd0};
-					xs <= X_YF;
-				end
-				X_Z3:
-				if (STAGE != 1) begin
-					if (!mw) mw <= 1'b1;
-					else begin
-						mw <= 1'b0;
-						if (STAGE2_PRE_SUB) begin
-							// the step / 8, cut toward 0, times the lines
-							m_a    <= 27'($signed(m_pr[44:20]) + $signed({1'b0, m_pr[44] && (|m_pr[19:0])}));
-							m_b    <= 27'(ix);
-							c_base <= '0;
-							xs     <= X_Z1;
-						end else begin
-							z  <= 24'((v_z(va) < v_z(vb) ? v_z(va) : v_z(vb)) + 24'(m_pr >> 17));
-							xs <= X_YF;
-						end
+						// the edge goes to stage 2 (ho is read the next clock, when yf / yf_pend are set)
+						ho_valid <= 1'b1;
+						busy     <= 1'b0;
+						xs       <= X_IDLE;
 					end
 				end
 				X_YF:
@@ -773,46 +732,17 @@ module gpu3d_edge #(
 							dv_num_q <= {14'b0, ylen, 10'b0};
 							dv_den   <= 25'(xlen);
 						end
-						k    <= 4'd0;
-						c_v  <= 1'b0;
-						c2_v <= 1'b0;
-						if (!STAGE2_PRE_SUB) iab <= sel_ab(4'd0);
-						if (lin) begin
-							// W is constant on a linear edge; Z (W-buffer) is the one perspective item
-							w <= edge_w0;
-							k <= (wbuf_e && !DS_LIN17) ? 4'd6 : 4'd1;
-							if (!STAGE2_PRE_SUB) iab <= sel_ab((wbuf_e && !DS_LIN17) ? 4'd6 : 4'd1);
-						end
-						if (STAGE2_PRE_SUB) iab <= sel_ab(k_ld);
-						xs <= (lin && !DS_LIN17) ? X_IL : X_IP;
+						k <= k_ld;
+						if (w_const) w <= edge_w0;
+						xs <= X_IP;
 					end
 				end
-				// perspective: base + ((d * factor) >> 9), one item a clock: item k issued, item k-1's
-				// product registered, item k-2 written (pw, above)
+				// one item a clock
 				X_IP:
 				if (STAGE != 1) begin
-					c2_lsh    <= c_lsh;
-					c2_tb     <= c_tb;
-					c2_v      <= c_v;
-					c2_k      <= c_k;
-					c2_direct <= c_direct;
-					c2_base   <= c_base;
-					c_v       <= 1'b0;
-					if (k <= 4'd5 || (k == 4'd6 && wbuf_e) || (k == 4'd7 && toon_e && !TOONR)) begin
-						m_a      <= STAGE2_PRE_SUB ? 27'(it_b) : 27'(it_d);
-						m_b      <= STAGE2_PRE_SUB ? 27'(it_signed) : 27'(it_pf);
-						c_v      <= 1'b1;
-						c_k      <= k;
-						c_lsh    <= it_lsh;
-						c_tb     <= gpu3d_pkg::tex_round(it_a[16:0], it_b[16:0], {2'd0, ylen[7:2]}) &
-							{2{it_lsh && (k == 4'd4 || k == 4'd5)}};
-						c_direct <= STAGE2_PRE_SUB ? (ylen == 0) : it_dir;
-						c_base   <= STAGE2_PRE_SUB || it_dir ? it_a : (it_lt ? it_a : it_b);
-						k        <= (k == 4'd5 && !wbuf_e) ? 4'd7 : k + 4'd1;
-						iab      <= sel_ab(STAGE2_PRE_SUB ? k_ld : (k == 4'd5 && !wbuf_e) ? 4'd7 : k + 4'd1);
-					end else if (!c_v) xs <= X_FIN;
+					if (k <= 4'd5) k <= k_ld;
+					else if (!c_v) xs <= X_FIN;
 				end
-				X_IL:    ;
 				// STAGE 1, an edge without the perspective division: handed over as from X_H
 				X_HO:
 				if (STAGE != 2 && ho_ready) begin
@@ -840,13 +770,9 @@ module gpu3d_edge #(
 		// last item issued, or idle)
 		if (STAGE == 2) begin
 			logic bfree;
-			bfree = xs == X_IDLE || xs == X_FIN ||
-				(xs == X_IP && !(k <= 4'd5 || (k == 4'd6 && wbuf_e) || (k == 4'd7 && toon_e && !TOONR)));
-			// PFE: items 0-5, [6: W-buffer Z], [7: toon red]. The last one's operands are latched the clock
-			// before it is issued, so va/vb are free from two clocks before that.
-
-			if (PFE && xs == X_IP)
-				bfree = bfree || k >= ((toon_e && !TOONR) ? (wbuf_e ? 4'd5 : 4'd4) : (wbuf_e ? 4'd4 : 4'd3));
+			// PFE: item 5's operands are latched the clock before it is issued, so va/vb are free from two clocks
+			// before that.
+			bfree = xs == X_IDLE || xs == X_FIN || (xs == X_IP && k >= (PFE ? 4'd3 : 4'd6));
 
 			if (rst) begin
 				pf_st <= 3'd0;
@@ -874,16 +800,7 @@ module gpu3d_edge #(
 				endcase
 		end
 
-		if (pw)
-			case (pk)
-				4'd0:    w <= pv[15:0];
-				4'd6:    z <= pv[23:0];
-				4'd7:    ;
-				4'd1:    ;
-				4'd2:    ;
-				4'd3:    ;
-				4'd4:    ;
-				default: ;
-			endcase
+		if (pw && pk == 4'd0) w <= pv[15:0];
+		if (pw && (pk == 4'd6 || pk == 4'd0 && wbuf_e)) z <= pv[23:0];
 	end
 endmodule

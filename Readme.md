@@ -28,14 +28,14 @@ Games up to 472 MB load directly. Full 512 MB files, such as Pokémon Black 2 an
 | Screen Mode | Side by Side, Stacked, Toggle: one screen at a time, or HDMI + Analog: one screen on each |
 | Sizes | Equal, or Large & Small |
 | Primary Screen | the one that is left, shown, large, or on HDMI |
-| Rotation | None, Left, Right: for games played with the DS held like a book. D-pad and cursor turn too |
+| Rotation | None, Left, Right: for games played with the DS held like a book. D-pad and cursor turn too, unless *Rotate Controls* is off |
 | Gap | None, or 8 to 96 pixels between the screens |
 
 On a CRT use Toggle: one screen fills the picture in its right shape. With a second display on HDMI, HDMI + Analog gives each its own screen. Side by Side fits both on the CRT, but narrow. The other layouts, rotation and the gap exist only on HDMI, or on analog video with `vga_scaler=1`; otherwise the analog output shows Side by Side.
 
 ## Controls
 
-The DS's buttons are mapped as usual, and the left stick is a second D-pad. The touchscreen has a cursor: move it with the right stick or a mouse, and touch with a mouse button or the Touch button. With *Return to Center* on the Touch page the cursor follows the stick's position and goes back to the middle when you let go; *Stick Range* sets how far it goes.
+The DS's buttons are mapped as usual, and the left stick is a second D-pad. The touchscreen has a cursor: move it with the right stick or a mouse, and touch with a mouse button or the Touch button. *Touch Stick* on the Touch page swaps the two sticks. With *Return to Center* the cursor follows the stick's position and goes back to the middle when you let go; *Stick Range* sets how far it goes.
 
 | Button | Does |
 | --- | --- |

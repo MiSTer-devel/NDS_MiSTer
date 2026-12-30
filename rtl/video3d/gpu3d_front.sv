@@ -78,6 +78,11 @@ module gpu3d_front #(
 	// x of vertices 0, 1 and n-1, all that S_PCHK's single-line case reads (vertices arrive in order)
 	logic [8:0] vx0, vx1, vxl;
 	logic prev_mask;  // PrevIsShadowMask (DS)
+	// A polygon's W values are shifted together to fill 16 bits; the highest nibble its W-buffer depths use tells
+	// how far (p_nz: from the second on).
+	logic [5:1] p_nz;
+	wire [2:0] p_wsh = !p_wbuf || p_nz[5:3] == 3'b001 ? 3'd0 : p_nz[5] ? 3'd2 : p_nz[4] ? 3'd1 :
+		p_nz[2] ? 3'd5 : p_nz[1] ? 3'd6 : 3'd7;
 
 	// EPH: the coverage divider's operands ylen and xlen are held by their registers while it runs, so it
 	// keeps no copy of them
@@ -506,15 +511,14 @@ module gpu3d_front #(
 	};
 	wire hr_we = st == S_HDR && ps_valid && ps_ready && ps_type == 2'd0;
 
-	logic tail;
+	wire tail = st == S_PCHK;
 
 	logic [39:0] tail_word, q_word, q_hi;
 	logic attr_hi;
 
-	// The header is two words: the high one is written in the first vertex clock, where there is no header
-	// write.
+	// The header is two words: the high one is written after the vertices, with p_wsh in attribute bits 23-21,
+	// which hold nothing.
 	always_ff @(posedge clk) begin
-		tail <= hr_we && !rst;
 		if (hr_we) begin
 
 			tail_word <= hr_wd[79:40];
@@ -534,7 +538,7 @@ module gpu3d_front #(
 		.clk,
 		.we   (hr_we || tail),
 		.waddr({tail ? tail_wa : h_w, tail}),
-		.wdata(tail ? tail_word : hr_wd[39:0]),
+		.wdata(tail ? {tail_word[39:33], p_wsh, tail_word[29:0]} : hr_wd[39:0]),
 		.raddr({h_sn, s_take}),
 		.rdata(q_word)
 	);
@@ -652,6 +656,7 @@ module gpu3d_front #(
 	logic [4:0]       a_alt;  // left < right
 	logic [4:0][15:0] a_base;  // min(left, right), modulo 2^16
 	logic [4:0][16:0] a_ad;  // |right - left|
+	logic [1:0]       a_snap;  // s, t: linear, and rising from a whole texel
 	logic             t_alt;  // the same for the fill-less red
 	logic [8:0] t_base, t_ad;
 	// SS_SP0: the span's ends and the swap (sp_sw also addresses u_eps's read)
@@ -729,6 +734,7 @@ module gpu3d_front #(
 	logic [ 9:0] xdiffx;  // span width
 	logic [22:0] xrecipx;  // the DS's (1<<22)/xdiff
 	logic        linx;  // both ends share w: linear interpolation
+	logic        s_col;  // a one-pixel column between upright edges
 	logic [ 2:0] lin_k;  // linear path: attribute being divided
 	// ceil(2^37/xdiff). The descriptor reads the table's registered output itself: xdiffx holds from SS_FILL
 	// until the next polygon's, so lr_q is the same word from SS_RCP to SS_OUT.
@@ -789,9 +795,10 @@ module gpu3d_front #(
 			//   X-major length (dx >>> 18) - ((dx - inc) >>> 18) or ((dx + inc) >>> 18) - (dx >>> 18), mod
 			//   2^13:
 			//     (L + inc) >> 18, or (inc + ~L) >> 18
-			//   Y-major coverage test ((dx + inc) >>> 18) != (dx >>> 18): L + inc >= 2^18
+			//   Y-major coverage test ((dx + inc) >>> 18) != (dx >>> 18): L + inc >= 2^18, L without its 9
+			//   lowest bits (DS)
 
-			lsum      = 28'(ps_inc) + 28'(dx[17:0] ^ {18{ps_xmaj && (sd ^ ps_neg)}});
+			lsum      = 28'(ps_inc) + 28'({dx[17:9], dx[8:0] & {9{ps_xmaj}}} ^ {18{ps_xmaj && (sd ^ ps_neg)}});
 
 			if (ps_xmaj) begin
 				if (!sw || sd) len = 13'(lsum[27:18]);
@@ -1052,8 +1059,10 @@ module gpu3d_front #(
 					r_kind <= {e_xmaj[!sw], e_neg[!sw]};
 					xdiffx <= fx_xd;
 
-					// equal W with the low seven bits clear
-					linx   <= (e_w[0] == e_w[1]) && (e_w[0][6:0] == 7'd0);
+					// equal W with the low nine bits clear
+					linx   <= (e_w[0] == e_w[1]) && (e_w[0][8:0] == 9'd0);
+					// DS: a column between two upright edges counts as facing front in the depth test
+					s_col  <= e_inc[0] == 0 && e_inc[1] == 0 && xs == xe && !s_ismask;
 
 					at_k   <= 3'd0;
 					ss     <= SS_ATTR;
@@ -1072,6 +1081,8 @@ module gpu3d_front #(
 							a_ad[j]               <= sw ? a[16:0] : b[16:0];
 						end
 					end
+					if (at_k == 3'd3 || at_k == 3'd4)
+						a_snap[at_k[2]] <= linx && (sw ? b < a && b[3:0] == 4'd0 : a < b && a[3:0] == 4'd0);
 					if (at_k == 3'd5) begin
 						// the fill-less red (toon/highlight spans only)
 						logic [8:0] ta, tb;
@@ -1184,6 +1195,7 @@ module gpu3d_front #(
 					if (vcnt == 4'd0) vx0 <= ps_vdata[8:0];
 					if (vcnt == 4'd1) vx1 <= ps_vdata[8:0];
 					vxl  <= ps_vdata[8:0];
+					for (int i = 1; i < 6; i++) p_nz[i] <= vcnt != 4'd0 && p_nz[i] || ps_vdata[17+4*i+:4] != 4'd0;
 					vcnt <= vcnt + 4'd1;
 					if (vcnt + 4'd1 == p_nv) st <= S_PCHK;
 				end
@@ -1277,9 +1289,7 @@ module gpu3d_front #(
 	logic signed [11:0] g_lim1, g_lim2, g_lim3, g_x1, g_x2;
 	logic signed [11:0] r_lim1, r_lim2, r_lim3;
 	logic signed [11:0] p_l1, p_l2, p_xe1;  // xs + l_len, xe - r_len + 1, xe + 1
-	logic [3:0] g_ye;
 	always_comb begin
-		g_ye   = s_first ? 4'h4 : s_last ? 4'h8 : 4'h0;
 		// limits min(p_l1, p_xe1, 256) etc.; the 256 clamp is formed once. The sums are registered in
 		// SS_ATTR's first clock, the limits in the later ones (timing).
 		g_lim3 = p_xe1;
@@ -1295,7 +1305,7 @@ module gpu3d_front #(
 	end
 	// Segment 1's start (xs) and the ends (r_lim*) are the registers themselves: they hold through SS_OUT,
 	// the only state the raster takes fe_desc in.
-	logic        [3:0]       sg_ye;
+	logic        [1:0]       sg_ye;
 	logic        [2:0]       sg_en;
 	logic signed [1:0][11:0] sg_sb;
 	always_ff @(posedge clk) begin
@@ -1314,8 +1324,8 @@ module gpu3d_front #(
 		end
 
 		if (ss == SS_RCP) begin
-			sg_ye <= {3'd0, g_ye != 4'd0};
-			sg_en <= {r_fill, !(s_wire && g_ye == 0), l_fill};
+			sg_ye <= {s_first, s_first || s_last};
+			sg_en <= {r_fill, !s_wire || s_first || s_last, l_fill};
 			sg_sb <= {g_x2, g_x1};
 		end
 	end
@@ -1324,7 +1334,7 @@ module gpu3d_front #(
 		fe_desc.attr     = s_attr;
 		fe_desc.texparam = s_texparam;
 		fe_desc.texpal   = s_texpal;
-		fe_desc.facing   = s_facing;
+		fe_desc.facing   = s_facing || s_col;
 		fe_desc.wbuf     = s_wbuf;
 		fe_desc.lin      = linx;
 		fe_desc.yedge    = sg_ye;
@@ -1346,6 +1356,7 @@ module gpu3d_front #(
 		fe_desc.alt    = a_alt;
 		fe_desc.abase  = a_base;
 		fe_desc.ad     = a_ad;
+		fe_desc.snap   = a_snap;
 		fe_desc.toon   = s_toon;
 		fe_desc.talt   = t_alt;
 		fe_desc.tbase  = t_base;
@@ -1355,6 +1366,7 @@ module gpu3d_front #(
 		fe_desc.ars    = '0;
 		fe_desc.zbase    = zl;
 		fe_desc.zlt      = zs_d[24];
+		fe_desc.wsh      = s_attr[23:21];
 		fe_desc.dz       = s_wbuf ? zs_d[23:0] : {zs_s, 1'b0};
 		fe_desc.ci = 4'(cv_n);
 		fe_desc.lp = y[0];

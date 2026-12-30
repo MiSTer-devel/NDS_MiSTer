@@ -26,12 +26,19 @@ endmodule
 // box: BOX_TEST's polygon (new groups from 16, not 8). none: nothing is left. ovf: out of groups.
 //
 // WALK reads Position[3] and Position[comp] of each entry: e = w - (+-comp), negative outside. BUILD keeps
-// the inside entries; an outside one gives a new vertex on its edge to each inside neighbour. A new vertex
-// takes G = floor(-e(out) * 2^31 / (e(in) - e(out))) + 1, then each word is out + (in - out) * G / 2^31,
-// rounded toward zero; Position[comp] is set to +-Position[3]. Green and blue are filled (| FFFh) and red's
-// low 12 bits dropped as read, except in a vertex made in the same plane. A polygon that crosses the far
-// plane leaves nothing unless POLYGON_ATTR bit 12 is set. A reused vertex's Position[3] counts 24 bits, so
-// the reused pair is not copied.
+// the inside entries; an outside one gives a new vertex on its edge to each inside neighbour. With the way
+// from out to in as x = -e(out) / (e(in) - e(out)), each of its words is out + (in - out) * x, rounded:
+//   X up, Y down (right and down on the screen)
+//   Z and W to the nearest, a tie toward the later vertex in the polygon's order
+//   texture coordinates and colours up. A colour is a 9-bit number: green and blue end in four ones, red in
+//   the light's fraction for toon and highlight (POLYGON_ATTR mode 2), else in 0.
+// Position[comp] is set to +-Position[3]. A polygon that crosses the far plane leaves nothing unless
+// POLYGON_ATTR bit 12 is set. A reused vertex's Position[3] counts 24 bits, so the reused pair is not copied.
+//
+// x is cut to 31 fraction bits, gl, and gh = gl + 1. Each word takes the one that keeps an exact tie or whole
+// number on the right side. Where the polygon leaves the screen a tie goes to out: there gl must lie below x,
+// not on it, so 1 is taken off the dividend. A value closer than |in - out| / 2^31 to a tie can come out one
+// off; that is about one word in 100,000.
 //
 // u is the one adder (e, a word's base, and -e(out) for the divider); u_m keeps e by vertex group and the
 // bases, by word, three clocks behind the write.
@@ -43,8 +50,7 @@ module gpu3d_gxclip1 #(
 	parameter logic [10:0] A_CATTR = 11'd211,
 	parameter int          G_P     = 0,
 	parameter int          G_C     = 4,
-	parameter int          G_T     = 8,
-	parameter bit          CLIPRED = 1'b1
+	parameter int          G_T     = 8
 ) (
 	input  logic  clk,
 	rst,
@@ -76,6 +82,7 @@ module gpu3d_gxclip1 #(
 	output logic        dr,
 	dt,
 	ds,
+	output logic        dl,    // with ds: the dividend's low 31 bits are ones, not zeros
 	output logic [63:0] dnum,
 	output logic [31:0] dden,
 	input  logic        dbusy,
@@ -93,11 +100,14 @@ module gpu3d_gxclip1 #(
 	} st_t;
 	st_t        st;
 	logic [5:0] ocm;
-	logic       fara;
+	logic fara, toon;
 	always_ff @(posedge clk)
 		if (we) begin
 			if (wa == A_OCM) ocm <= wd[5:0];
-			if (wa == A_CATTR) fara <= wd[12];
+			if (wa == A_CATTR) begin
+				fara <= wd[12];
+				toon <= wd[5:4] == 2'd2;
+			end
 		end
 
 	// The half-planes still to do, in order z+, z-, y+, y-, x+, x-.
@@ -114,7 +124,7 @@ module gpu3d_gxclip1 #(
 	logic bank, cs2;
 	logic [3:0] n, m;  // the list's length; the new list's
 	logic [2:0] ld;  // entries of the first list still to copy in
-	logic [4:0] pool, jbase;  // next new group; the first one of this plane
+	logic [4:0] pool;  // next new group
 	logic pfull;  // no group left: 31 is used again
 	logic lw, lwb;
 	logic [3:0] lwi;
@@ -166,7 +176,8 @@ module gpu3d_gxclip1 #(
 	logic [3:0] ik;
 	logic [5:0] ii;
 	logic [4:0] io, in_, inw;
-	logic [31:0] g;
+	logic rl, il;  // the polygon leaves the screen here
+	logic [31:0] gl, gh;
 	logic i1v, i2v, i3v, i4v, i5v, i6v;
 	logic [ 3:0] i2k;
 
@@ -198,29 +209,29 @@ module gpu3d_gxclip1 #(
 	);
 
 	// The words of a new vertex, one a clock.
-	wire red = i2k == 4'(G_C), col = i2k == 4'(G_C + 1) || i2k == 4'(G_C + 2);
+	wire red = i2k == 4'(G_C), gb = i2k == 4'(G_C + 1) || i2k == 4'(G_C + 2);
 
-	wire [5:0] ib = g[31] ? ii : {1'b0, io};
-
-	wire fli = (col || red && !CLIPRED) && ii[4:0] < jbase, flo = (col || red && !CLIPRED) && ib[4:0] < jbase;
+	wire [5:0] ib = gh[31] ? ii : {1'b0, io};
 
 	wire wa24 = w2v ? gc[5] : ii[5] && i2k == 4'(G_P + 3), wb24 = !w2v && ib[5] && i2k == 4'(G_P + 3);
 
-	wire rlo = red;
+	// a colour's bits below its 9; the ones carry a sum with a remainder up
+	wire [11:0] c1 = {{4{gb}}, {8{red || gb}}}, c0 = {{4{!red || toon}}, 8'hFF};
 
-	wire [31:0] vi = {qa[31:24] & {8{!wa24}}, qa[23:12], qa[11:0] & {12{!rlo}} | {12{fli}}};
-	wire [31:0] vo = {qb[31:24] & {8{!wb24}}, qb[23:12], qb[11:0] & {12{!rlo}} | {12{flo}}};
+	wire [31:0] vi = {qa[31:24] & {8{!wa24}}, qa[23:12], qa[11:0] & c0 | c1};
+	wire [31:0] vo = {qb[31:24] & {8{!wb24}}, qb[23:12], qb[11:0] & c0 | c1};
 
-	// The adder: w -+ comp; 0 + a word's base; 0 - e(out).
+	// The adder: w -+ comp; 0 + a word's base; 0 - e(out), one less where the polygon leaves the screen.
 	wire ub = w2v || i2v, us = w2v && psg;
 	wire [32:0] ua = {vi[31], vi} & {33{w2v}};
 	wire [32:0] uo = ub ? {vo[31], vo} ^ {33{us}} : ~{eq[31], eq};
 
-	assign u    = ua + uo + 33'(!ub || us);
+	assign u    = ua + uo + 33'(ub ? us : !sp);
 
 	assign dr   = job;
 	assign dt   = igo;
 	assign ds   = rgo;
+	assign dl   = sp;
 	assign dnum = {u, 31'd0};
 	assign dden = pe;
 	function automatic logic [3:0] kw(input logic [3:0] s, input logic [1:0] c);
@@ -240,13 +251,18 @@ module gpu3d_gxclip1 #(
 	logic [31:0] d;
 	assign mo  = i3v;
 	assign mao = d;
-	assign mbo = g;
 
-	// out + trunc(product / 2^31)
+	// gh or gl: what is rounded up must not come out too large, nor too small what is rounded down. For the
+	// nearest, away from the vertex a tie goes to.
+	logic k_nr, k_hi;
+	assign mbo = k_hi ^ (d[31] && !k_nr) ? gh : gl;
+
+	// out + product / 2^31, rounded
 	wire         i6c = mq[35:32] == 4'(G_P) + {2'd0, pcomp};
 	wire  [31:0] ra_ = i6c ? cwd ^ {32{!psg}} : mq[31:0];
 	wire  [31:0] rb_ = i6c ? 32'd0 : acc[62:31];
-	wire         rc_ = i6c ? !psg : acc[63] && acc[30:0] != 31'd0;
+	wire         rc_ = i6c ? !psg : mq[35:33] == 3'b001 ? acc[30] :
+		mq[35:32] != 4'(G_P + 1) && acc[30:0] != 31'd0;
 	wire         idle_j = !rv && !ion;
 	logic        fh;
 	logic        tk;
@@ -277,6 +293,8 @@ module gpu3d_gxclip1 #(
 		i6v <= i5v;
 		i2k <= ra[3:0];
 		d   <= vi - vo;
+		k_nr <= i2k[3:1] == 3'b001;  // Z and W
+		k_hi <= i2k[3:1] == 3'b001 ? !il : i2k == 4'(G_P + 1);
 		bw  <= bw + 2'd1;
 		if (sh) begin
 			gp  <= gc;
@@ -314,10 +332,13 @@ module gpu3d_gxclip1 #(
 			ro <= gc[4:0];
 			ri <= jin;
 			rn <= gn;
+			rl <= sp;
 		end else if (igo) rv <= 1'b0;
 		if (igo) begin
 
-			g   <= dq + 32'd1;
+			gh  <= dq + 32'd1;
+			gl  <= dq;
+			il  <= rl;
 
 			io  <= ro;
 			ii  <= ri;
@@ -355,9 +376,6 @@ module gpu3d_gxclip1 #(
 				ix    <= nm1;
 				pcomp <= comp;
 				psg   <= sg;
-
-				if (comp != pcomp) jbase <= gn;
-
 			end
 			WALK:
 			if (lr == nm1) begin

@@ -6,9 +6,9 @@
 //                                B  blows                Y       Swap Screen
 //                                                        Select  Screen Mode
 //
-// The left stick is a second D-pad. The cursor lives on the DS's lower screen; the right stick and a mouse move
+// One stick is a second D-pad. The cursor lives on the DS's lower screen; the other stick and a mouse move
 // it too. The Touch button, a mouse button and Alt + A put the pen down. With the lower screen hidden there is
-// no cursor and no touch. With Return to Center the right stick's place is the cursor's, and the middle when it
+// no cursor and no touch. With Return to Center that stick's place is the cursor's, and the middle when it
 // is let go. A tap of Swap Screen stays; held, it shows the other screen until it is let go.
 // When the picture is turned, D-pad and cursor turn with it: up stays up for the player.
 module nds_controls (
@@ -17,8 +17,8 @@ module nds_controls (
 	input  logic        frame,       // one clock per frame
 	input  logic [31:0] joy,         // right left down up A B X Y L R Select Start, then the core's own:
 	                                 // Touch, Swap Screen, Screen Mode, Alt
-	input  logic [15:0] stick,       // right one: {Y, X}, signed, down and right are positive
-	input  logic [15:0] stick_pad,   // left one
+	input  logic [15:0] stick,       // for the cursor: {Y, X}, signed, down and right are positive
+	input  logic [15:0] stick_pad,   // as a D-pad
 	input  logic [ 1:0] turn,        // the picture: 1 turned left, 2 right
 	input  logic [24:0] mouse,       // hps_io's ps2_mouse
 	input  logic        set_toggle,  // menu: toggle mode, else both screens
@@ -39,7 +39,7 @@ module nds_controls (
 	// a button that went down with Alt stays away from the game until it is released
 	localparam logic [11:0] SHIFTED = 12'b0100_1111_1111;  // D-pad, A B X Y, Select
 	wire         alt = joy[15];
-	// the left stick as a D-pad, eight ways: a direction counts from a third of the way, and not if the other
+	// the stick as a D-pad, eight ways: a direction counts from a third of the way, and not if the other
 	// is more than twice as far
 	logic [ 7:0] ax, ay;
 	assign ax = stick_pad[7] ? ~stick_pad[7:0] : stick_pad[7:0];

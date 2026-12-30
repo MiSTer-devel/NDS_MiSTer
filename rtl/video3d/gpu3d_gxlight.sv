@@ -11,7 +11,8 @@
 //   dot   = sum(LDIR[k] * NT[k]) >> 9
 //   VB[c] += ambient + (diffuse * dot, if dot > 0) + specular * shine
 //   shine = from ((dot + NT[2])^2 >> 10) * SpecRecip >> 8, minus 512, clamped, optionally through the table
-// with VB starting at emission << 14, and CURCOL[c] = min(VB[c] >> 14, 31).
+// with VB starting at emission << 14, and CURCOL[c] = min(VB[c] >> 14, 31). Red also gets the four bits
+// below, for toon and highlight: CURCOL bits 11:8, all ones over 31.
 //
 // The DSP block works as two multipliers. NORMALs overlap: one with n lights can start every 9 + 7 n ticks of
 // clk_2x (n = 0 as 1); a colour takes 9 + 7 (n + 2) + 7.
@@ -160,6 +161,7 @@ module gpu3d_gxlight3 #(
 	logic [2:0] nfl;
 	logic [5:0] fs;
 	logic [4:0] vo[3], cw5;
+	logic [3:0] vof;  // red's fraction
 	wire vo_n = vo_f != start_k;
 	always_ff @(posedge clk) begin
 		for (int c = 0; c < 3; c++) if (st_we && st_k == 2'd1) memi[c] <= st_d[16+5*c+:5];
@@ -228,7 +230,7 @@ module gpu3d_gxlight3 #(
 	assign cw   = |fs[3:1];
 	assign land = fs[5];
 	assign cwa  = A_CURCOL + {9'd0, fs[3], fs[2]};
-	assign cwd  = {15'd0, cw5, 12'hFFF};
+	assign cwd  = {15'd0, cw5, vof, 8'hFF};
 
 	// clk_2x: the issue. It runs in slots of 7 ticks with three lights at work (li0 the newest); a NORMAL's
 	// transform (9 ticks) goes between two slots.
@@ -556,6 +558,7 @@ module gpu3d_gxlight3 #(
 			vo[0] <= vo[1];
 			vo[1] <= vo[2];
 			vo[2] <= vt > 10'd31 ? 5'd31 : vt[4:0];
+			if (c5 == 2'd0) vof <= vt > 10'd31 ? 4'hF : vs[2][13:10];
 		end
 		if (rst) begin
 			k1   <= K_NONE;

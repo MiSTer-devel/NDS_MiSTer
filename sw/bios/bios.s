@@ -168,18 +168,21 @@ swi_handler:
   swi_label_arm7_only(swi_get_pitch_table)                   // 1B
   swi_label_arm7_only(swi_get_volume_table)                  // 1C
   swi_label_arm7_only(swi_get_boot_procs)                    // 1D
+#ifdef PLATFORM_TWL
+  swi_label(swi_invalid)                                     // 1E
+#endif
   swi_label(swi_custom_halt_post)                            // 1F
 #ifdef PLATFORM_TWL
   swi_label(swi_invalid)                                     // 20
   swi_label(swi_invalid)                                     // 21
   swi_label(swi_invalid)                                     // 22
   swi_label(swi_invalid)                                     // 23
-  swi_label(swi_invalid)                                     // 24
-  swi_label(swi_invalid)                                     // 25
-  swi_label(swi_invalid)                                     // 26
-  swi_label(swi_invalid)                                     // 27
-  swi_label(swi_invalid)                                     // 28
-  swi_label(swi_invalid)                                     // 29
+  swi_label(swi_sha1_init)                                   // 24
+  swi_label(swi_sha1_update)                                 // 25
+  swi_label(swi_sha1_finish)                                 // 26
+  swi_label(swi_sha1_hash)                                   // 27
+  swi_label(swi_sha1_equal)                                  // 28
+  swi_label(swi_sha1_stretch)                                // 29
 #endif
 
 swi_invalid:
@@ -207,6 +210,26 @@ swi_complete:
 
 padding_a:
   .word 0x0
+
+#ifdef PLATFORM_TWL
+// The SHA-1 functions are in sha1.c. The stack may be on an odd word here, which they don't mind.
+#ifdef TARGET_ARM9
+  #define call_c(f) blx f
+#else
+  #define call_c(f) bl f
+#endif
+#define swi_c(name, f) \
+name: \
+  call_c(f) ; \
+  b swi_complete
+
+swi_c(swi_sha1_init, sha1_init)
+swi_c(swi_sha1_update, sha1_update)
+swi_c(swi_sha1_finish, sha1_finish)
+swi_c(swi_sha1_hash, sha1_hash)
+swi_c(swi_sha1_equal, sha1_equal)
+swi_c(swi_sha1_stretch, sha1_stretch)
+#endif
 
 swi_halt:
 #ifdef TARGET_ARM7

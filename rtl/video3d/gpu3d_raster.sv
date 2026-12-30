@@ -141,7 +141,7 @@ module gpu3d_raster #(
 	// translucent flag (attr 22) and back-facing bit (attr 4) share the translucent ID's six bits (the ID is
 	// compared only with bit 22 set, bit 4 only with it clear). Layout: {cov[1:0], pid[5:4], bit 22, ID or
 	// bit 4, fog, alpha 31, depth, alpha or {edge, pid[3:0]}, colour}. Without bit 22 the ID's low three bits
-	// are an edge pixel's slope (edge_kind).
+	// are an edge pixel's kind (edge_kind).
 
 	localparam int LS = 60;
 	function automatic [LS-1:0] lb_st(input [LW-1:0] e);
@@ -550,6 +550,17 @@ module gpu3d_raster #(
 	wire            dly_en = adv && !rst;
 
 	logic [23:0] p13_z, p20_z;
+	// a W-buffer's depth from the pixel's W (16 bits), see span_t
+	function automatic [23:0] w_depth(input [23:0] w, input [2:0] sh);
+		case (sh)
+			3'd1:    w_depth = {4'd0, w[15:0], 4'd0};
+			3'd2:    w_depth = {w[15:0], 8'd0};
+			3'd5:    w_depth = {12'd0, w[15:4]};
+			3'd6:    w_depth = {16'd0, w[15:8]};
+			3'd7:    w_depth = {20'd0, w[15:12]};
+			default: w_depth = w;
+		endcase
+	endfunction
 	// Pixel numbers, the index of every per-pixel RAM and queue: in P13 to P16 (w13 counts, the others follow
 	// with adv_f), next to enter P17 (r17) and P19 (r19), in P17, P18 (i17, i18) and P19 (i19).
 	localparam int EQA = $clog2(EQT + EQP + 10);
@@ -852,12 +863,11 @@ module gpu3d_raster #(
 
 	// P12-P13: each attribute as one multiply-add in a DSP, left * (2^17 - f) + right * f, >> 17: f is the
 	// linear
-	// 17-bit factor, or (the perspective factor) << 9. s, t get + 2^12 before the shift where tex_round says so (DS).
+	// 17-bit factor, or (the perspective factor) << 9. DS: s, t with snap go up to a whole texel (16 units) from less
+	// than 1/32 unit below it.
 
 	logic [4:0][16:0] p12_left, p12_right;
 	logic [17:0] p12_left_weight, p12_right_weight;
-	logic             p12_round_texcoord;
-	logic [      7:0] p12_len;  // the span's pixels / 4
 	logic [4:0][15:0] p13_weighted;
 
 	genvar k;
@@ -873,9 +883,8 @@ module gpu3d_raster #(
 			) * $signed(
 				{1'b0, p12_right_weight}
 			);
-			// the + 2^12 carries into bit 17 exactly when the low bits are all set
-			wire [1:0] rnd = gpu3d_pkg::tex_round(p12_left[k], p12_right[k], p12_len);
-			assign p13_weighted[k] = sum[32:17] + 16'(k >= 3 && rnd[0] && p12_round_texcoord && (&sum[16:12]));
+			if (k >= 3) assign p13_weighted[k] = {sum[32:21] + 12'(sd_cur.snap[k-3] && (&sum[20:12])), sum[20:17]};
+			else assign p13_weighted[k] = sum[32:17];
 		end
 	endgenerate
 
@@ -1336,11 +1345,16 @@ module gpu3d_raster #(
 	// DS: where two polygons share an edge and are equally deep, the one that has the edge's pixels by the fill
 	// rules ends up on top, also if it is drawn later. A left edge has them unless it is X-major and rising, a
 	// right edge only then. edge_kind is {1, slope} on the side that has them (own) or on the other, else 0: the
-	// other's goes into the line buffer, and own passes at equal depth where it finds the same slope.
-	function automatic [2:0] edge_kind(input own, input [1:0] part, input [1:0] lk, input [1:0] rk);
+	// other's goes into the line buffer, and own passes at equal depth where it finds the same slope. The first
+	// line's inside counts as owning a level edge (3), the last line's as not; that pairs with any X-major slope.
+	function automatic [2:0] edge_kind(input own, input span_t d, input [1:0] part);
 		logic [1:0] k;
-		k = part[1] ? rk : lk;
-		edge_kind = part[0] && (((k == 2'b10) == part[1]) == own) ? {1'b1, k} : 3'd0;
+		k = part[1] ? d.rk : d.lk;
+		if (part[0]) edge_kind = ((k == 2'b10) == part[1]) == own ? {1'b1, k} : 3'd0;
+		else edge_kind = d.yedge[0] && d.yedge[1] == own ? 3'd3 : 3'd0;
+	endfunction
+	function automatic edge_pair(input [2:0] a, input [2:0] b);
+		edge_pair = a[2] && b[2] ? a[1:0] == b[1:0] : a[1] && b[1];
 	endfunction
 	always_comb begin
 		logic [31:0] ta, ba;
@@ -1358,14 +1372,14 @@ module gpu3d_raster #(
 		t_top    = dsel(ct, ta, eq, fc, wb);
 		t_bot_ta = dsel(cb, ta, eq, fc, wb);
 		t_bot_ba = dsel(cb, ba, eq, fc, wb);
-		k        = edge_kind(1'b1, T21.part, d21.lk, d21.rk);
-		if (k[2] && !eq && d21.attr[5:4] != 2'd3) begin
-			if (ct[1:0] == 2'b10 && {ta[22], ta[18:16]} == {1'b0, k}) t_top = 1'b1;
-			if (cb[1:0] == 2'b10 && {ba[22], ba[18:16]} == {1'b0, k}) t_bot_ba = 1'b1;
+		k        = edge_kind(1'b1, d21, T21.part);
+		if (!eq && d21.attr[5:4] != 2'd3) begin
+			if (ct[1:0] == 2'b10 && !ta[22] && edge_pair(k, ta[18:16])) t_top = 1'b1;
+			if (cb[1:0] == 2'b10 && !ba[22] && edge_pair(k, ba[18:16])) t_bot_ba = 1'b1;
 		end
-		// mask: stencil bit 0 = top fails, bit 1 = lower fails under an edge
+		// mask: stencil bit 0 = top fails, bit 1 = lower fails under an edge; both stay set
 		dt_sv    = st_rdata;
-		if (!t_top) dt_sv = 2'd1;
+		if (!t_top) dt_sv = dt_sv | 2'd1;
 		if (ta[3:0] != 0 && !t_bot_ba) dt_sv = dt_sv | 2'd2;
 		// shadows: stencil bit 0 picks the layer, bit 1 keeps the edge flags; the attribute tested stays the
 		// top one even on the lower layer
@@ -1488,7 +1502,7 @@ module gpu3d_raster #(
 		opaque = p22_sh[22:18] == 5'd31;
 		if (!(!T22.v || T22.ghost || p22_kill))
 			if (opaque) begin
-				attr    = s_polyattr(d22) | {28'b0, edge_f} | {13'b0, edge_kind(1'b0, T22.part, d22.lk, d22.rk), 16'b0};
+				attr    = s_polyattr(d22) | {28'b0, edge_f} | {13'b0, edge_kind(1'b0, d22, T22.part), 16'b0};
 				aa_here = dcnt[4] && (T22.part != 2'd2 || edge_f != 0);
 				if (aa_here) begin
 					// left edge (part 1) or right edge (part 3)
@@ -1876,8 +1890,6 @@ module gpu3d_raster #(
 					p12_left[k]  <= {nx_d.alt[k], nx_d.abase[k]};
 					p12_right[k] <= nx_d.ad[k];
 				end
-				p12_round_texcoord <= nx_d.lin;
-				p12_len            <= nx_d.xdiff[9:2];
 			end
 			if (adv) begin
 				// the span's late fields follow its first pixel into P14
@@ -1957,8 +1969,8 @@ module gpu3d_raster #(
 				end
 				// for signed deltas the slice is the low 24 bits of the signed floor, added to the left
 				// endpoint
-				p13_z      <= d12.zbase + (d12.wbuf ? p12_zm[31:8] : p12_zm[23:0] ^ {24{d12.zlt}}) +
-					24'(!d12.wbuf && d12.zlt);
+				p13_z      <= w_depth(d12.zbase + (d12.wbuf ? p12_zm[31:8] : p12_zm[23:0] ^ {24{d12.zlt}}) +
+					24'(!d12.wbuf && d12.zlt), d12.wsh);
 				p13_tv     <= 9'((36'(p12_ta) * 36'(p12_tf) + {p12_tc, 17'd0}) >> 17);
 				// P14: toon, texture address
 				p14_toon_a <= tv13[8:4];

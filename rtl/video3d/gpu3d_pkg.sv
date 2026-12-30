@@ -5,7 +5,7 @@ package gpu3d_pkg;
 		logic [31:0] attr, texparam;
 		logic [12:0] texpal;
 		logic facing, wbuf, lin;
-		logic [3:0] yedge;
+		logic [1:0] yedge;  // {the polygon's first line, its first or last}
 		logic signed [11:0] xs;
 		// segments 1-3: left edge, inside, right edge; segment k covers [sb[k], se[k])
 		logic [2:0] en;
@@ -17,13 +17,15 @@ package gpu3d_pkg;
 		logic [4:0][15:0] abase;
 		logic [4:0][16:0] ad;
 		logic [4:0] alt;
+		logic [1:0] snap;  // s, t: linear, and rising from a whole texel
 		// linear interpolation: ad / xdiff and ad % xdiff
 		logic [4:0][15:0] aqs;
 		logic [4:0][9:0] ars;
-		// Depth: left Z, and {zlt, dz}: the difference to the right (W-buffer), or the step a pixel, dz, down if
-		// zlt (Z-buffer).
+		// Depth: left Z or W, and {zlt, dz}: the difference to the right (W-buffer), or the step a pixel, dz, down
+		// if zlt (Z-buffer). The W-buffer's depth is the result shifted by wsh: {right, by 4, 8 or 12 bits}.
 		logic [23:0] zbase, dz;
 		logic zlt;
+		logic [2:0] wsh;
 		logic [22:0] xrecip;
 		// Antialias coverage start and step per edge (a Y-major edge's coverage is a start with step 0).
 		logic [9:0] l_cstart, r_cstart, l_cinc, r_cinc;
@@ -38,17 +40,6 @@ package gpu3d_pkg;
 		// gpu3d_front's u_cv MLAB at {ci, side}.
 		logic [3:0] ci;
 	} span_t;
-
-	// How a linear texture coordinate between the ends a and b is rounded (DS). [0]: up a little, clear where the
-	// texture is enlarged to more than about twice its size (the ends less than 8 units a pixel apart; len is the
-	// number of pixels / 4). [1]: the ends are 4096 units or more apart.
-	function automatic logic [1:0] tex_round(input logic [16:0] a, input logic [16:0] b, input logic [7:0] len);
-		logic [11:0] d;
-		logic [10:0] m;
-		d = a[16:5] - b[16:5];
-		m = d[10:0] ^ {11{d[11]}};
-		return {|m[10:7], m >= {3'd0, len}};
-	endfunction
 
 	// DS fog: a density of 127 counts as 128. The density is T0 + floor((T1 - T0) * f / 2^17) with T0, T1
 	// table entries (0-127) and f a 17-bit fraction, or T0 itself off the table (spec). It lies between T0

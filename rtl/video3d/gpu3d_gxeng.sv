@@ -336,7 +336,7 @@ module gpu3d_gxeng #(
 	logic [1:0] fu_owk;
 
 	// The clip unit runs while the microcode waits at jc CLW.
-	logic cl_fin, cl_none, cl_ovf, cl_rd, cl_cw, cl_cwn, cl_mo, cl_ds, cl_dr, cl_dt;
+	logic cl_fin, cl_none, cl_ovf, cl_rd, cl_cw, cl_cwn, cl_mo, cl_ds, cl_dl, cl_dr, cl_dt;
 	logic [10:0] cl_ra, cl_cwa;
 	logic [9:0] cl_rb;
 	logic [31:0] cl_cwd, cl_ma, cl_mb, cl_dden;
@@ -680,6 +680,7 @@ module gpu3d_gxeng #(
 	// The attribute latches (CurColor, TexCoords) and CurVertex. Every register-file write to a latched word
 	// also writes its latch; the front's COLOR and TEXCOORD go to the latches alone.
 	logic [ 4:0] at_c                                                                           [3];
+	logic [ 3:0] at_f;  // red's fraction, from the lighting unit
 	logic [15:0] at_t                                                                           [2];
 	logic        ffw_o;  // a latch write is in O
 	logic [2:0] ffk_o, ffk_m;  // its kind: 0 COLOR, 1 TEXCOORD, 2-7 VTX_16, 10, XY, XZ, YZ, DIFF
@@ -737,12 +738,14 @@ module gpu3d_gxeng #(
 		if (rf_we) begin
 
 			for (int k = 0; k < 3; k++) if (rf_wa == FF_A_CURCOL + 11'(k)) at_c[k] <= rf_wd[16:12];
+			if (rf_wa == FF_A_CURCOL) at_f <= 4'd0;
 
 		end
 
 		if (we_m) for (int k = 0; k < 3; k++) if (wa_m == FF_A_CURV + 11'(k)) at_v[k] <= R[15:0];
 
 		if (lu_w2) for (int k = 0; k < 3; k++) if (lu_cwa == FF_A_CURCOL + 11'(k)) at_c[k] <= lu_cwd[16:12];
+		if (lu_w2 && lu_cwa == FF_A_CURCOL) at_f <= lu_cwd[11:8];
 
 		if (rst) at_m <= 2'd0;
 		else if (popu && !mp && e_hidx == 6'd24) at_m <= e_data[31:30];
@@ -757,6 +760,7 @@ module gpu3d_gxeng #(
 			at_t[0] <= ffd_m[15:0];
 			at_t[1] <= ffd_m[31:16];
 		end else if (ffw_m && !ffv_m) begin
+			at_f    <= 4'd0;
 			at_c[0] <= ffd_m[4:0];
 			at_c[1] <= ffd_m[9:5];
 			at_c[2] <= ffd_m[14:10];
@@ -920,6 +924,7 @@ module gpu3d_gxeng #(
 		.dv_req (cl_dr),
 		.dv_take(cl_dt),
 		.dv_go  (cl_ds),
+		.dv_l   (cl_dl),
 		.dv_n   (cl_dnum[63:31]),
 		.dv_d   (cl_dden),
 		.dv_busy(rw_busy),
@@ -1030,6 +1035,7 @@ module gpu3d_gxeng #(
 		.dr   (cl_dr),
 		.dt   (cl_dt),
 		.ds   (cl_ds),
+		.dl   (cl_dl),
 		.dnum (cl_dnum),
 		.dden (cl_dden),
 		.dbusy(div_busy),
@@ -1812,7 +1818,7 @@ module gpu3d_gxeng #(
 				cw_l ? cl_h[2:0] : hg,
 				2'b01,
 				cw_i,
-				{15'd0, at_c[cw_i], 12'hFFF}
+				{15'd0, at_c[cw_i], at_f, 8'hFF}
 			};
 			4'd5: wq_d = {1'b0, hg, 4'd8, {{16{at_t[0][15]}}, at_t[0]}};
 			4'd6: wq_d = {1'b0, hg, 4'd9, {{16{at_t[1][15]}}, at_t[1]}};

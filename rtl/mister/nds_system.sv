@@ -30,6 +30,7 @@ module nds_system #(
 	input  logic        set_sizes,    // a large and a small screen
 	input  logic        set_dual,     // one screen on HDMI, the other on the analog output
 	input  logic [ 1:0] set_turn,     // the screens turned: 1 left, 2 right
+	input  logic        set_upright,  // but not D-pad and cursor
 	input  logic [ 6:0] set_gap,      // pixels between them
 	input  logic        set_lower,
 	input  logic        set_center,   // the touch cursor goes back to the middle with the stick
@@ -42,8 +43,8 @@ module nds_system #(
 	input  logic [ 1:0] ss_slot,
 	// controls
 	input  logic [31:0] joy,
-	input  logic [15:0] stick,        // right one: the cursor
-	input  logic [15:0] stick_pad,    // left one: a D-pad
+	input  logic [15:0] stick,        // the cursor
+	input  logic [15:0] stick_pad,    // a D-pad
 	input  logic [24:0] mouse,
 	input  logic [64:0] rtc,          // hps_io's RTC, BCD; bit 64 changes with each new time
 	// files
@@ -424,7 +425,7 @@ module nds_system #(
 		.stick,
 		.stick_pad,
 		.mouse,
-		.turn     (set_turn),
+		.turn     (set_upright ? 2'd0 : set_turn),
 		.set_toggle,
 		.set_sizes(set_sizes || set_dual),
 		.set_lower,
