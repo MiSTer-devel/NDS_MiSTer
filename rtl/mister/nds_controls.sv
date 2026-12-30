@@ -156,7 +156,6 @@ module nds_controls (
 		// a change in the menu wins over the buttons
 		{set_t, set_s, set_l} <= {set_toggle, set_sizes, set_lower};
 		if ({set_t, set_s, set_l} != {set_toggle, set_sizes, set_lower}) {flip_mode, flip_scr, swapped} <= 3'b000;
-		m_t <= mouse[24];
 		if (frame) begin
 			px <= move(px, sx, MAX_X);
 			py <= move(py, sy, MAX_Y);
@@ -168,6 +167,7 @@ module nds_controls (
 			end
 			if (sx != 13'sd0 || sy != 13'sd0 || push_on || touch || alt) show <= 8'd180;
 		end else if (m_t != mouse[24]) begin
+			m_t   <= mouse[24];
 			m_btn <= |mouse[1:0];  // a PlayStation touchpad clicks with the right button
 			px    <= move(px, mx, MAX_X);
 			py    <= move(py, my, MAX_Y);
