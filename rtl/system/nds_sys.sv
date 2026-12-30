@@ -41,6 +41,7 @@ module nds_sys #(
 	input  logic        hb_mem,
 	input  logic [ 7:1] dma_stop9,
 	input  logic [ 3:1] dma_trig7,
+	input  logic        prio7,  // EXMEMCNT bit 15: the ARM7 goes first in main RAM
 	// DMA memory port (sys_dma)
 	output logic        m_req,
 	output logic        m_we,
@@ -51,6 +52,7 @@ module nds_sys #(
 	output logic        m_unit,
 	output logic [31:0] m_dst,
 	output logic        m_pair,  // the request is two 16-bit units
+	output logic        m_new,   // it begins a burst in main RAM
 	output logic [ 1:0] m_ln,    // see sys_dma
 	output logic [31:0] m_wdata,
 	input  logic        m_ack,
@@ -264,6 +266,7 @@ module nds_sys #(
 		.hb_mem,
 		.stop9    (dma_stop9),
 		.trig7    (dma_trig7),
+		.prio7,
 		.m_req,
 		.m_we,
 		.m_cpu,
@@ -273,6 +276,7 @@ module nds_sys #(
 		.m_unit,
 		.m_dst,
 		.m_pair,
+		.m_new,
 		.m_ln,
 		.m_wdata,
 		.m_ack,

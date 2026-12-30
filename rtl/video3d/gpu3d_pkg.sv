@@ -9,6 +9,7 @@ package gpu3d_pkg;
 		logic signed [11:0] xs;
 		// segments 1-3: left edge, inside, right edge; segment k covers [sb[k], se[k])
 		logic [2:0] en;
+		logic [1:0] thin;  // {right, left} edge drawn only where the texture lets something through
 		logic signed [2:0][11:0] sb, se;
 		logic [15:0] wl, wr;
 		logic [9:0] xdiff;
@@ -35,7 +36,7 @@ package gpu3d_pkg;
 		logic [8:0] tbase;
 		logic [9:0] tad;
 		logic lp;  // line parity (gpu3d_raster's line buffers)
-		logic [1:0] lk, rk;  // the left and right edge's slope: {X-major, falling}
+		logic [1:0] lk, rk;  // the left and right edge's slope: {X-major, falling}; a steep right one: {0, upright}
 		// The four coverage fields above are 0: the span's coverage start and step per side are in
 		// gpu3d_front's u_cv MLAB at {ci, side}.
 		logic [3:0] ci;

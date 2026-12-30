@@ -1279,6 +1279,9 @@ module gpu2d_bg
 		done   <= 1'b0;
 		if (rst) begin
 			js   <= J_IDLE;
+			// a split pass paints in any js: in J_IDLE the palette cache reads the scrubber's address, and the
+			// first lookup would never hit
+			c_split <= 1'b0;
 			s1.v <= 1'b0;
 			s2.v <= 1'b0;
 			p1.v <= 1'b0;

@@ -9,8 +9,7 @@ module gpu3d_edge #(
 	parameter bit WL0   = 0,
 	parameter bit PFE   = 0,
 	parameter int HW    = 432,
-	parameter int BKW   = 2,
-	parameter bit YNW   = 1'b1
+	parameter int BKW   = 2
 ) (
 	input  logic            clk,
 	input  logic            rst,
@@ -29,6 +28,7 @@ module gpu3d_edge #(
 	input  logic [ BKW-1:0] bank,
 	input  logic [     7:0] y,
 	input  logic            wbuf,
+	input  logic            one_w,  // the whole polygon has one W with its low bits clear: linear
 	input  logic            aa,     // coverage step needed (DISP3DCNT antialiasing)
 	input  logic            facing,
 	input  logic            dummy,  // single-line polygon: vertex dv only
@@ -40,8 +40,8 @@ module gpu3d_edge #(
 	// the result is read while dv_busy is low.
 	input  logic [     3:0] dv,
 	output logic            dv_start,
-	output logic [31+YNW:0] dv_num,    // STAGE 1: a wire, taken by the divider at dv_start
-	output logic [    24:0] dv_den,
+	output logic [    31:0] dv_num,    // STAGE 1: a wire, taken by the divider at dv_start
+	output logic [    22:0] dv_den,
 	input  logic            dv_gnt,
 	input  logic            dv_busy,
 	input  logic [    17:0] dv_q,
@@ -60,6 +60,7 @@ module gpu3d_edge #(
 	output logic        [     9:0] xcovinc,
 	output logic        [     7:0] ylen,
 	output logic        [     8:0] vbx,  // x of the edge's lower vertex
+	output logic                   same,  // STAGE 2: this edge joins the same two points as the one before it
 	// interpolated at y
 	output logic [    15:0] w,
 	output logic [    23:0] z,
@@ -85,8 +86,8 @@ module gpu3d_edge #(
 	function automatic [7:0] v_y(input [115:0] v);
 		v_y = v[16:9];
 	endfunction
-	function automatic [23:0] v_z(input [115:0] v);
-		v_z = v[40:17];
+	function automatic [23:0] v_z(input [115:0] v);  // the Z-buffer's depth
+		v_z = {v[40:26], 9'd0};
 	endfunction
 	function automatic [15:0] v_w(input [115:0] v);
 		v_w = v[56:41];
@@ -107,12 +108,12 @@ module gpu3d_edge #(
 		else vstep = (i == 0) ? n - 4'd1 : i - 4'd1;
 	endfunction
 
-	// vertex records (a copy per edge unit). Stage 2 stores them packed to 74 bits.
+	// vertex records (a copy per edge unit). Stage 2 stores them packed to 65 bits.
 	logic [BKW+3:0] vm_raddr;
 	logic [  115:0] vm_rdata;
 	logic [115:0] vm_ram, vm_q;
 	localparam bit PACK_VTX = STAGE == 2;
-	localparam int VW = PACK_VTX ? 74 : 116;
+	localparam int VW = PACK_VTX ? 65 : 116;
 	logic [VW-1:0] vm_write, vm_read;
 	generate
 		if (PACK_VTX) begin : g_vtx_pack
@@ -124,19 +125,19 @@ module gpu3d_edge #(
 				vm_wdata[66],
 				vm_wdata[65:61],
 				vm_wdata[57],
-				vm_wdata[40:17]
+				vm_wdata[40:26]
 			};
 			assign vm_ram = {
-				vm_read[73:42],
-				vm_read[41:37],
-				{4{vm_read[36]}},
-				vm_read[35:31],
-				{4{vm_read[30]}},
-				vm_read[29:25],
-				{4{vm_read[24]}},
+				vm_read[64:33],
+				vm_read[32:28],
+				{4{vm_read[27]}},
+				vm_read[26:22],
+				{4{vm_read[21]}},
+				vm_read[20:16],
+				{4{vm_read[15]}},
 				16'd0,
-				vm_read[23:0],
-				17'd0
+				vm_read[14:0],
+				26'd0
 			};
 
 		end else begin : g_vtx_full
@@ -224,8 +225,9 @@ module gpu3d_edge #(
 	logic l_wbuf, l_aa, l_toon;
 	// WL0: stage 1 may start the next edge in the clock stage 2 reads this one's handover, when the front's
 	// polygon inputs are already the next polygon's: wbuf, aa and toon are latched at the start.
-	logic s1_wbuf, s1_aa, s1_toon;
+	logic s1_wbuf, s1_aa, s1_toon, s1_one_w;
 	wire wbuf_i = WL0 ? s1_wbuf : wbuf;
+	wire one_w_i = WL0 ? s1_one_w : one_w;
 	wire aa_i = WL0 ? s1_aa : aa;
 	wire toon_i = WL0 ? s1_toon : toon;
 	wire wbuf_e = STAGE == 2 ? l_wbuf : wbuf_i;
@@ -262,7 +264,7 @@ module gpu3d_edge #(
 	wire  [28:0] lf_hi = ixp * lr_qr[37:19], lf_lo = ixp * lr_qr[18:0];
 	wire  [18:0] lf_sum = lf_hi[18:0] + 19'(lf_lo[28:19]);
 
-	logic [31:0] t_den1;
+	logic [22:0] t_den1;
 	logic [ 9:0] yf;
 	logic [22:0] xrecip;
 
@@ -273,8 +275,6 @@ module gpu3d_edge #(
 	logic        z_go;  // the first clock of X_YF: the depth is issued
 	logic c_v, c_direct, c2_v, c2_direct, c_lsh;
 	logic c_snap, c2_snap;  // a linear texture coordinate that rises from an even start
-	logic c_near, c2_near;  // W to the nearest
-	logic c_fall, c2_fall;
 	logic c2_lsh;  // the item's shift, one stage on
 	logic [3:0] c_k, c2_k;
 	logic [24:0] c_base, c2_base;
@@ -283,6 +283,7 @@ module gpu3d_edge #(
 	// toon polygons. it_a, it_b are the item's end values, loaded into iab a clock ahead (timing).
 	logic signed [24:0] it_a, it_b;
 	logic [49:0] iab;
+	// the two vertices' W, in STAGE 2 as handed over
 	logic [15:0] hand_w0, hand_w1;
 	wire [15:0] edge_w0 = PACK_VTX ? hand_w0 : v_w(va);
 	wire [15:0] edge_w1 = PACK_VTX ? hand_w1 : v_w(vb);
@@ -297,8 +298,8 @@ module gpu3d_edge #(
 			sel_ab = {25'(v_lit(va)), 25'(v_lit(vb))};
 		else sel_ab = {25'(v_a(va, 3'(kv - 4'd1))), 25'(v_a(vb, 3'(kv - 4'd1)))};
 	endfunction
-	// W is constant on a linear edge, but for one with W of 8000h and more, whose upper bytes are equal
-	wire       w_const = lin && !wbuf_e && !edge_w0[15] && !edge_w1[15];
+	// W is constant on a linear edge; the W-buffer's is issued all the same, as it is the depth too
+	wire       w_const = lin && !wbuf_e;
 	// in stage 2 every iab load is sel_ab of the k being loaded, so one selector serves all
 	wire [3:0] k_ld = xs == X_IP ? k + 4'd1 : xs == X_YF ? {3'd0, w_const} : 4'd6;
 	wire [3:0] it_n = xs == X_IP ? k : 4'd6;  // the item in iab
@@ -346,7 +347,8 @@ module gpu3d_edge #(
 	wire [18:0] it_signed = {it_fall && it_over, it_asc};
 
 	// STAGE 1 -> 2 handover: {bank, cur, nxt (stage 2 reads the vertices), ix, ylen, xlen, xmaj, lin,
-	// need_lf, yf_pend, yf, lf, xrecip, zf, inc, neg, dx, xval, vbx, wbuf, aa, toon}, then the two vertex Ws
+	// need_lf, yf_pend, yf, lf, xrecip, zf, inc, neg, dx, xval, vbx, wbuf, aa, toon}, then the upper vertex's
+	// {y, x} and the two vertex Ws
 	localparam int HU = BKW + 8 + 10 + 8 + 10 + 1 + 1 + 1 + 1 + 10 + 18 + 23 + 10 + 27 + 1 + 32 + 10 + 9 + 3;
 	wire [HU-1:0] ho_control = {
 		sbank,
@@ -372,7 +374,7 @@ module gpu3d_edge #(
 		aa_i,
 		toon_i
 	};
-	assign ho      = HW'({ho_control, v_w(va), v_w(vb)});
+	assign ho      = HW'({ho_control, va[16:0], edge_w0, edge_w1});
 
 	assign pfo_v   = STAGE == 1 && busy && xs != X_IDLE && xs != X_WALK;
 	assign pfo_idx = {sbank, cur, nxt};
@@ -389,35 +391,20 @@ module gpu3d_edge #(
 	end
 	wire dv_idle = !dv_busy && !dv_start;
 	assign fin = STAGE == 2 && xs == X_FIN && (!cov_pend || dv_idle);
-	wire  [  HU-1:0] hi_u = HU'(hi >> 32);
-	// the handed-over edge's vertices ({bank, cur, nxt})
-	// DS, W-buffer: in the factor x * w0 / (x * w0 + (ylen - x) * w1), w counts without bit 0; if only w0 is odd,
-	// the divisor's w0 is rounded up instead
-	wire             w_odd = wbuf_e && va[41] && !vb[41];
-	wire  [    31:0] h_den = t_den1 + m_pr[31:0] + (w_odd ? {21'd0, ix, 1'b0} : 32'd0);  // X_H's denominator
-	wire  [31+YNW:0] h_num = (32 + YNW)'({t_den1, 9'b0});
+	wire  [  HU-1:0] hi_u = HU'(hi >> 49);
+	logic [    16:0] xy0;  // STAGE 2: the upper vertex
+	// DS: the factor is x * w0 / (ylen * w1 - x * ((W1 - W0) >> 1)), w0 and w1 without bit 0 of W0 and W1. The
+	// cut difference makes the divisor x * w0 + (ylen - x) * w1, and x more if only W0 is odd.
+	wire             w_odd = edge_w0[0] && !edge_w1[0];
+	wire  [    14:0] w0x = edge_w0[15:1];
+	wire  [    14:0] w1x = edge_w1[15:1];
+	wire  [    22:0] h_den = t_den1 + m_pr[22:0] + (w_odd ? 23'(ix) : 23'd0);  // X_H's denominator
+	wire  [    31:0] h_num = {t_den1, 9'b0};
 	// STAGE 1: the divider's numerator is h_num itself: it is taken only at dv_start, the clock after X_H,
 	// and t_den1 changes only in X_F
-	logic [31+YNW:0] dv_num_q;
+	logic [31:0] dv_num_q;
 
 	assign dv_num = (STAGE == 1) ? h_num : dv_num_q;
-
-	// X_F's and X_G's W operands (the factor's denominator weights), from va, vb and wbuf, which hold from
-	// X_E to X_G
-	wire         w_big = !wbuf_e && (va[56] || vb[56]);  // w bit 15 of either vertex
-	logic [15:0] w1x;
-	always_comb begin
-		logic [15:0] a1;
-		a1 = v_w(vb);
-		if (w_big) begin
-
-			w1x = a1 >> 8;
-
-		end else begin
-
-			w1x = {a1[15:1], a1[0] && !wbuf_e};
-		end
-	end
 
 	assign vys_ra = nxt;
 	// nxt after this clock (the start, the walk's step)
@@ -446,8 +433,8 @@ module gpu3d_edge #(
 			pw = 1'b1;
 			pk = c2_k;
 			// DS: a texture coordinate's way goes up to a whole number of texels (16 units) from less than 1/16
-			// unit below it; the way of the Z-buffer's W goes to the nearest, a half away from the upper vertex
-			up = c2_snap && (&m_pr[20:13]) || c2_near && m_pr[8] && (!c2_fall || (|m_pr[7:0]));
+			// unit below it
+			up = c2_snap && (&m_pr[20:13]);
 			// base + p9 + up as one two-operand adder: up is the carry in
 			ps = {c2_base, 1'b1} + {p9, up};
 			pv = c2_direct ? c2_base : ps[25:1];
@@ -470,12 +457,9 @@ module gpu3d_edge #(
 			c_base   <= it_a;
 			c_direct <= ylen == 0;
 			c_lsh    <= it_lsh;
-			c_fall   <= it_fall;
 			c_snap   <= it_lsh && (it_n == 4'd4 || it_n == 4'd5) && !it_a[0] && !it_fall;
-			c_near   <= it_n == 4'd0 && !wbuf_e && !it_lsh;
 			c2_v     <= !rst && c_v;
-			{c2_k, c2_base, c2_direct, c2_lsh, c2_fall, c2_snap, c2_near} <=
-				{c_k, c_base, c_direct, c_lsh, c_fall, c_snap, c_near};
+			{c2_k, c2_base, c2_direct, c2_lsh, c2_snap} <= {c_k, c_base, c_direct, c_lsh, c_snap};
 		end
 		// The x at y, a clock after X_E from its registered dx: nothing reads xval before the edge is done,
 		// and dx, va, neg and the limits hold until the next edge.
@@ -506,7 +490,9 @@ module gpu3d_edge #(
 
 						if (PACK_VTX) begin
 
-							{hand_w0, hand_w1} <= hi[31:0];
+							{xy0, hand_w0, hand_w1} <= hi[48:0];
+							// (its y, x, the edge's length and the lower vertex's x)
+							same <= hi[48:32] == xy0 && hi_u[HU-BKW-19-:8] == ylen && hi_u[11:3] == vbx;
 
 						end
 						// inc, neg, dx, xval, vbx are kept here until the next edge is taken (gpu3d_front
@@ -529,6 +515,7 @@ module gpu3d_edge #(
 					sd      <= side;
 					sbank   <= bank;
 					s1_wbuf <= wbuf;
+					s1_one_w <= one_w;
 					s1_aa   <= aa;
 					s1_toon <= toon;
 					cur     <= dummy ? dv : vtop;
@@ -619,7 +606,6 @@ module gpu3d_edge #(
 					logic signed [31:0] d;
 					logic ln, ny;
 					logic [9:0] ixc;
-					logic [15:0] a0, a1, n0;
 					logic               dinc;
 					logic        [14:0] dk;
 					logic signed [31:0] di;
@@ -645,24 +631,10 @@ module gpu3d_edge #(
 						ixc = ixp;  // (y - y0) + io, formed in X_D
 						ix_q <= ixc;
 
-						a0 = v_w(va);
-						a1 = v_w(vb);
-						if (w_big) begin
-							// DS: Z-buffer with max(w) >= 0x8000 uses w >> 8, and is linear when those are
-							// equal
-
-							ln = a0[15:8] == a1[15:8];
-
-							n0 = a0 >> 8;
-						end else begin
-							// DS: linear when w bits 0-5 are clear and both are equal; the full w goes into
-							// the factor, with the W-buffer without bit 0 (w_odd)
-							ln = (a0 == a1) && ((a0 & 16'h3F) == 0);
-							n0 = {a0[15:1], a0[0] && !wbuf_e};
-						end
+						ln = one_w_i;
 						lin <= ln;
 
-						ny = (ylen != 0) && (!ln || wbuf_e);
+						ny = (ylen != 0) && !ln;
 
 						yf_pend   <= 1'b0;
 						need_lf_q <= 1'b0;
@@ -670,7 +642,7 @@ module gpu3d_edge #(
 						zf        <= lf_hi[18:9];
 
 						m_a       <= 27'(ixc);
-						m_b       <= 27'(n0);
+						m_b       <= 27'(w0x);
 						xs        <= ny ? X_F : X_HO;
 					end
 				end
@@ -678,7 +650,7 @@ module gpu3d_edge #(
 				X_F:
 				if (STAGE != 2) begin
 					// w0n and w0x are identical, so their product serves den and X_H's numerator
-					t_den1 <= m_p[31:0];
+					t_den1 <= m_p[22:0];
 					xs     <= X_G;
 				end
 				X_G:
@@ -690,7 +662,7 @@ module gpu3d_edge #(
 				end
 				X_H:
 				if (STAGE != 2) begin
-					logic [31:0] den;
+					logic [22:0] den;
 					den = h_den;
 					if (!mw) mw <= 1'b1;
 					else if ((den == 0 || dv_gnt) && (STAGE != 1 || ho_ready)
@@ -700,7 +672,7 @@ module gpu3d_edge #(
 						else begin
 							dv_start <= 1'b1;
 							dv_num_q <= h_num;
-							dv_den   <= den[24:0];
+							dv_den   <= den;
 							yf_pend  <= 1'b1;
 						end
 						// the edge goes to stage 2 (ho is read the next clock, when yf / yf_pend are set)
@@ -722,7 +694,7 @@ module gpu3d_edge #(
 						need_lf_q <= 1'b0;
 						dv_start  <= 1'b1;
 						dv_num_q  <= 32'({ix, 17'b0});
-						dv_den    <= 25'(ylen);
+						dv_den    <= 23'(ylen);
 						yf_pend   <= 1'b1;
 					end else begin
 						// antialias coverage step (ylen << 10) / xlen, X-major edges only
@@ -730,7 +702,7 @@ module gpu3d_edge #(
 						if (aa_e && xmaj) begin
 							dv_start <= 1'b1;
 							dv_num_q <= {14'b0, ylen, 10'b0};
-							dv_den   <= 25'(xlen);
+							dv_den   <= 23'(xlen);
 						end
 						k <= k_ld;
 						if (w_const) w <= edge_w0;
@@ -801,6 +773,7 @@ module gpu3d_edge #(
 		end
 
 		if (pw && pk == 4'd0) w <= pv[15:0];
-		if (pw && (pk == 4'd6 || pk == 4'd0 && wbuf_e)) z <= pv[23:0];
+		// (DS: the Z-buffer's depth goes along the line with 23 bits)
+		if (pw && (pk == 4'd6 || pk == 4'd0 && wbuf_e)) z <= {pv[23:1], pv[0] && wbuf_e};
 	end
 endmodule

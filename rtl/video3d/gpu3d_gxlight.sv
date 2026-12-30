@@ -9,7 +9,7 @@
 //
 // Per NORMAL: NT = normal through the vector matrix, bits 22..12. Per enabled light:
 //   dot   = sum(LDIR[k] * NT[k]) >> 9
-//   VB[c] += ambient + (diffuse * dot, if dot > 0) + specular * shine
+//   VB[c] += ambient + (diffuse * dot, if dot > 0) + specular * shine, each product without its low 5 bits
 //   shine = from ((dot + NT[2])^2 >> 10) * SpecRecip >> 8, minus 512, clamped, optionally through the table
 // with VB starting at emission << 14, and CURCOL[c] = min(VB[c] >> 14, 31). Red also gets the four bits
 // below, for toon and highlight: CURCOL bits 11:8, all ones over 31.
@@ -379,8 +379,10 @@ module gpu3d_gxlight3 #(
 	end
 
 	logic               ntl;
-	logic        [22:0] nd;
-	wire signed  [15:0] dot = nd[15:0];
+	logic        [24:0] nd;
+	logic        [ 4:0] nh;
+	wire signed  [10:0] nt = {nd[22:18] + nh, nd[17:12]};
+	wire signed  [15:0] dot = nd[24:9];
 	wire signed  [15:0] d2s = dot + 16'(ntv[2]);
 	logic signed [10:0] d2;
 	logic dl5, dl6;
@@ -412,7 +414,7 @@ module gpu3d_gxlight3 #(
 	logic [9:0] dlp, slp, alp;
 	logic [4:0] lcc, mdc, msc, mac;
 	wire  [ 9:0] dl = dlp, sp = slp;
-	logic [18:0] am;
+	logic [9:0] am;
 
 	// The two products. Half 0 takes the RAM's word or DIFF; half 1 takes SQ, RECIP, SPEC and the matrix's
 	// high bits (only 5 bits of that product are used).
@@ -428,7 +430,7 @@ module gpu3d_gxlight3 #(
 			end
 			2'(K_DOT): begin
 
-				ma0_n = ntl && c2[1] ? signed'(nd[22:12]) : ntv[c2];
+				ma0_n = ntl && c2[1] ? nt : ntv[c2];
 
 				mb0_n = 19'(signed'(q[10:0]));
 				ma1_n = d2;
@@ -449,10 +451,12 @@ module gpu3d_gxlight3 #(
 		endcase
 	end
 
-	// The transform's and dot's sums, and RECIP's clamp.
-	wire first = k4 == K_DOT ? c4 == 2'd0 : n4 == 2'd0;
-	wire [22:0] nsum = (first ? 23'd0 : nd) + (k4 == K_DOT ? 23'(p0[24:9]) : p0[22:0]) +
-		{k4 == K_DOT ? 5'd0 : p1[4:0], 18'd0};
+	// The transform's and dot's sums: nd takes half 0's products, those of dot without their low 9 bits, and nh
+	// the matrix's high bits, which nt adds. n_f: the sum's first product.
+	logic n_en, n_f, n_dot;
+	wire [24:0] nsum = (nd & {25{!n_f}}) + {p0[24:9], p0[8:0] & {9{!n_dot}}};
+
+	// RECIP's clamp
 	wire [9:0] psq = rc18b ? sq : p1[27:18];
 	wire sh8n = psq == 10'd0 && !p1[17];
 	wire [4:0] t17 = {psq[3:0], p1[17]};
@@ -466,9 +470,9 @@ module gpu3d_gxlight3 #(
 
 	wire dn_h = dn == 5'd19 && start_dq != dvt;
 
-	// The colour sums: one adder pair serves the three channels, which rotate through vs.
-	logic [23:0] vs[3], va;
-	wire [9:0] vt = vs[2][23:14];
+	// The colour sums, bits 23:5: one adder pair serves the three channels, which rotate through vs.
+	logic [18:0] vs[3], va;
+	wire [9:0] vt = vs[2][18:9];
 	always_ff @(posedge clk_2x) begin
 		k1  <= k0;
 		k2  <= k1;
@@ -510,9 +514,15 @@ module gpu3d_gxlight3 #(
 		end
 		if (k3 == K_SR) rc18b <= rc18;
 		if (k2 == K_SR) shine <= ut ? {q[7:0], 1'b0} : shine0;
-		if (k4 == K_NT || k4 == K_DOT) nd <= nsum;
+		n_en  <= k3 == K_NT || k3 == K_DOT;
+		n_dot <= k3 == K_DOT;
+		n_f   <= k3 == K_DOT ? c3 == 2'd0 : n3 == 2'd0;
+		if (n_en) begin
+			nd <= nsum;
+			nh <= (nh & {5{!n_f}}) + p1[4:0];
+		end
 		ntl <= k4 == K_NT && n4 == 2'd2;
-		if (ntl) ntv[c5] <= signed'(nd[22:12]);
+		if (ntl) ntv[c5] <= nt;
 		lcr <= {lcr[0], st == S_SL && sl == 3'd5};
 		if (lcr[1]) lc <= q[14:0];
 		{alp, slp, dlp} <= 30'({mac, 5'd0, msc, 5'd0, mdc} * lcc);
@@ -523,17 +533,17 @@ module gpu3d_gxlight3 #(
 		msc             <= ch(msp);
 		mac             <= ch(mam);
 
-		am              <= {alp, 9'd0};
+		am              <= alp;
 		sqp             <= {sqp[2:0], k0 == K_DOT && c0 == 2'd0};
 		if (sqp[3]) sq <= p1[19:10];
 		if (k4 == K_SR) shine0 <= !pos || sh8n || s14n ? 9'd0 : t17 != 5'd1 ? 9'd511 : p1[16:8];
 
-		va <= (f3p ? {5'd0, memi[c3], 14'd0} : vs[0]) + {5'd0, am};
+		va <= (f3p ? {5'd0, memi[c3], 9'd0} : vs[0]) + {5'd0, am, 4'd0};
 
 		if (k3 == K_COL || k4 == K_COL) begin
 			vs[0] <= vs[1];
 			vs[1] <= vs[2];
-			vs[2] <= va + {4'd0, p0[19:0]} + {4'd0, p1[19:0]};
+			vs[2] <= va + {4'd0, p0[19:5]} + {4'd0, p1[19:5]};
 		end
 
 		// SpecRecip = 2^18 / (512 - transformed z), 0 where that is not positive.
@@ -548,7 +558,7 @@ module gpu3d_gxlight3 #(
 		end
 		if (dn == 5'd19 && !dn_h) jl3 <= jl2;
 		if (ntl && c5 == 2'd2 && jlv) begin
-			den <= 12'd512 - 12'(signed'(nd[22:12]));
+			den <= 12'd512 - 12'(nt);
 			dr  <= 11'd0;
 		end else if (dn != 5'd0 && !dn_h) begin
 			dr <= dge ? dsb[10:0] : drn[10:0];
@@ -558,7 +568,7 @@ module gpu3d_gxlight3 #(
 			vo[0] <= vo[1];
 			vo[1] <= vo[2];
 			vo[2] <= vt > 10'd31 ? 5'd31 : vt[4:0];
-			if (c5 == 2'd0) vof <= vt > 10'd31 ? 4'hF : vs[2][13:10];
+			if (c5 == 2'd0) vof <= vt > 10'd31 ? 4'hF : vs[2][8:5];
 		end
 		if (rst) begin
 			k1   <= K_NONE;

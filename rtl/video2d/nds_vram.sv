@@ -378,6 +378,7 @@ module nds_vram
 	logic [39:0] q_rq;  // the head slot's word (read at q_hd)
 	logic        q_we;  // a write into the tail slot this clock, and its lanes
 	logic [ 3:0] q_ben;
+	logic [ 4:0] q_wa;  // that slot, or the one behind it
 	logic [55:0] push_d;
 	wire         wb_pop;
 	logic        wb_push;
@@ -438,7 +439,7 @@ module nds_vram
 		.lpm_type                          ("altsyncram")
 	) u_q (
 		.clock0   (clk),
-		.address_a(q_tl),
+		.address_a(q_wa),
 		.data_a   (q_wd),
 		.wren_a   (q_we),
 		.byteena_a(q_ben),
@@ -448,9 +449,9 @@ module nds_vram
 `else
 	logic [39:0] q_mem[32];
 	always_ff @(posedge clk) begin
-		if (q_we) for (int k = 0; k < 4; k++) if (q_ben[k]) q_mem[q_tl][10*k+:10] <= q_wd[10*k+:10];
+		if (q_we) for (int k = 0; k < 4; k++) if (q_ben[k]) q_mem[q_wa][10*k+:10] <= q_wd[10*k+:10];
 		// a read of the slot written at the same edge is undefined (mixed ports DONT_CARE): inverted here
-		q_rq <= q_we && q_tl == q_hd ? ~q_mem[q_hd] : q_mem[q_hd];
+		q_rq <= q_we && q_wa == q_hd ? ~q_mem[q_hd] : q_mem[q_hd];
 	end
 `endif
 	// q_tl - q_nx is the queue's count while wb_v (at most 16 of 32 slots)
@@ -476,6 +477,7 @@ module nds_vram
 	wire c_half = c_be == 4'b0011 || c_be == 4'b1100;
 	wire
 		hp_cmp = hp_v && c_half && {c_be[2], c_be[0]} == ~hp_he && c_view == hp_view && c_off[19:2] == hp_off;
+	assign q_wa = q_tl + {4'd0, hp_v && !hp_cmp};
 	wire
 		hp_due = hp_v && (hp_t == 3'd7 || (c_req && !c_ack && !c_we));  // waited long enough, or a read waits
 	// what enters the buffer / queue (wb_push) and whether the request is acked (wb_ack)
@@ -499,6 +501,12 @@ module nds_vram
 				};
 				q_we = wb_room;
 				q_ben = {c_be[2], c_be[2], c_be[0], c_be[0]};  // (its own half's lanes)
+			end else if (hp_v && c_wr && c_half) begin  // the staged half leaves alone, this one takes its place
+				wb_push  = wb_room;
+				push_d   = {hp_view, hp_off, hp_d, hp_d, hp_he};
+				wb_ack   = wb_room;
+				hp_stage = wb_room;
+				q_we     = wb_room;  // (behind the slot that the other leaves in)
 			end else if (hp_v &&
 						 (c_wr || hp_due)) begin  // the staged half alone (a write waits a clock behind it)
 				wb_push = wb_room;

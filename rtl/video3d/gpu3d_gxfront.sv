@@ -5,8 +5,8 @@
 // While they do not fit, wr_wait holds the writer, who must keep wr_data until the write completes.
 //
 // The timing model executes one entry per step, at most two per system cycle, at a fixed cost per entry; only
-// a BOX_TEST's depends on its result. It does not model the polygon pipeline. The engine (gpu3d_gxeng) runs
-// the same entries behind it, up to mx.
+// at a BOX_TEST it waits for the engine, which counts the test's time while it does it. It does not model the
+// polygon pipeline. The engine (gpu3d_gxeng) runs the same entries behind it, up to mx.
 module gpu3d_gxfront #(
 	parameter int EAW = 10
 ) (
@@ -43,7 +43,8 @@ module gpu3d_gxfront #(
 	input  logic  oc_rej,
 	input  logic  oc_quad,
 	output logic  test_exec,  // a BOX/POS/VEC_TEST completed in the model
-	input  logic  box_out,    // the last test executed is a BOX_TEST wholly outside
+	output logic  box_on,     // the model waits at a BOX_TEST, until box_end
+	input  logic  box_end,
 	output logic  dg_exec,    // the model executes an entry
 	output logic  work,       // a vertex or a test was written since the last SWAP_BUFFERS
 	output logic  e_avail,    // an entry the model has executed is ready for the engine
@@ -751,11 +752,6 @@ module gpu3d_gxfront #(
 
 	end
 
-	// A BOX_TEST counts 257 cycles, a DS's time for a box wholly inside, but 103 for one wholly outside: the
-	// engine tells while the model counts the last word's 255, and at 101 of them the rest is dropped.
-	localparam logic signed [CW-1:0] BOX_REST = 10'sd255 - 10'sd101;
-	logic bx, bx_o, bx_cut;  // a BOX_TEST is counted; it is outside; drop the rest
-
 	// Counting staged entries into the PIPE (while the FIFO is empty) and then the FIFO, as far as there is
 	// room.
 	assign mx_n = mx + (do_exec ? 9'd1 : 9'd0);
@@ -821,9 +817,7 @@ module gpu3d_gxfront #(
 			tm.vsf        <= 5'd1;
 			oc_skip       <= 2'd0;
 			work          <= 1'b0;
-			bx            <= 1'b0;
-			bx_o          <= 1'b0;
-			bx_cut        <= 1'b0;
+			box_on        <= 1'b0;
 			f             <= 9'd0;
 			p             <= 3'd0;
 			ws_mmode      <= 2'd0;
@@ -877,12 +871,8 @@ module gpu3d_gxfront #(
 				tm.pend_e <= 6'd0;
 			end
 			oc_skip <= 2'd0;
-			if (do_exec || do_fin) {bx, bx_o, bx_cut} <= {do_exec && hd.ntest == 2'd3, 2'b00};
-			else begin
-				bx_o   <= bx && (bx_o || box_out);
-				bx_cut <= bx_o && tm.cyc <= BOX_REST;
-				if (bx_cut) tm.cyc <= 10'sd1;
-			end
+			if (do_exec || do_fin) box_on <= do_exec && hd.ntest == 2'd3;
+			else if (box_on) tm.cyc <= box_end ? 10'sd1 : 10'sd3;  // its own 255 cycles don't count
 			cn = cn_1;
 			bz = busy;
 			c0 = b0 || b0s;

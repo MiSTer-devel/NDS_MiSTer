@@ -3,7 +3,6 @@
 // descriptor (fill rules, swap, X reciprocal, antialias coverage). The three overlap through queues. Also
 // sequences the lines: clears of lines 0-2, end of line, waiting on the final pass.
 module gpu3d_front #(
-	parameter bit YNW = 1'b1,
 	parameter int CIW = 4
 ) (
 	input  logic        clk,
@@ -69,7 +68,7 @@ module gpu3d_front #(
 	// toon/highlight polygon
 	state_t st;
 
-	logic   p_mask;
+	logic   p_mask, p_shadow;
 	logic   p_toon;
 	logic [3:0] p_nv, p_vtop, p_vbot, p_dvl, p_dvr;
 	logic p_covers, p_dummy;  // one-line polygon: the two x extremes are used
@@ -77,12 +76,20 @@ module gpu3d_front #(
 	logic [3:0] vcnt;
 	// x of vertices 0, 1 and n-1, all that S_PCHK's single-line case reads (vertices arrive in order)
 	logic [8:0] vx0, vx1, vxl;
-	logic prev_mask;  // PrevIsShadowMask (DS)
+	// DS: for even and odd lines, the last polygon of the shadow mode was a mask. A mask clears its line of the
+	// stencil only if it was not; until a shadow comes masks add up, over lines and frames.
+	logic [1:0] prev_mask;
 	// A polygon's W values are shifted together to fill 16 bits; the highest nibble its W-buffer depths use tells
 	// how far (p_nz: from the second on).
 	logic [5:1] p_nz;
 	wire [2:0] p_wsh = !p_wbuf || p_nz[5:3] == 3'b001 ? 3'd0 : p_nz[5] ? 3'd2 : p_nz[4] ? 3'd1 :
 		p_nz[2] ? 3'd5 : p_nz[1] ? 3'd6 : 3'd7;
+	// DS: a polygon is linear, along the edges as along the lines, where all its corners have one W with its low 7
+	// bits clear. p_w: the last corner's.
+	logic [15:0] p_w;
+	logic        p_same;
+	wire  [15:0] vd_w = ps_vdata[56:41];
+	wire         p_one_w = p_same && p_w[6:0] == 7'd0;
 
 	// EPH: the coverage divider's operands ylen and xlen are held by their registers while it runs, so it
 	// keeps no copy of them
@@ -119,7 +126,7 @@ module gpu3d_front #(
 	// stage 1's polygon header, latched at a_tk (p_* then load the next)
 	logic [3:0] q_nv, q_vtop, q_vbot, q_dvr;
 	logic q_dummy;
-	logic q_facing, q_wbuf, q_toon;
+	logic q_facing, q_wbuf, q_one_w, q_toon;
 	always_ff @(posedge clk)
 		if (a_tk) begin
 			q_nv     <= p_nv;
@@ -129,6 +136,7 @@ module gpu3d_front #(
 			q_dummy  <= p_dummy;
 			q_facing <= p_facing;
 			q_wbuf   <= p_wbuf;
+			q_one_w  <= p_one_w;
 			q_toon   <= p_toon;
 		end
 	wire [3:0] k_nv = (!a_tk) ? q_nv : p_nv;
@@ -141,6 +149,7 @@ module gpu3d_front #(
 	wire       k_dummy = (!a_tk) ? q_dummy : p_dummy;
 	wire       k_facing = (!a_tk) ? q_facing : p_facing;
 	wire       k_wbuf = (!a_tk) ? q_wbuf : p_wbuf;
+	wire       k_one_w = (!a_tk) ? q_one_w : p_one_w;
 	wire       k_toon = (!a_tk) ? q_toon : p_toon;
 
 	logic e_res, e_take;
@@ -173,13 +182,13 @@ module gpu3d_front #(
 	// The divider the two edge stages share. These are declared before both instances: some tools make
 	// implicit nets of names used ahead of their declaration.
 	logic e_dv_start, e_dv_gnt, f_dv_gnt;
-	logic [31+YNW:0] e_dv_num;
-	logic [    24:0] e_dv_den;
+	logic [    31:0] e_dv_num;
+	logic [    22:0] e_dv_den;
 	logic            e_dv_busy;
 	logic [    17:0] e_dv_q;
 	logic            ea_dv_start;
-	logic [31+YNW:0] ea_dv_num;
-	logic [    24:0] ea_dv_den;
+	logic [    31:0] ea_dv_num;
+	logic [    22:0] ea_dv_den;
 
 	gpu3d_edge #(
 		.STAGE(1),
@@ -200,6 +209,7 @@ module gpu3d_front #(
 		.bank    (vb_e),
 		.y,
 		.wbuf    (k_wbuf),
+		.one_w   (k_one_w),
 		.aa      (dispcnt[4]),
 		.facing  (k_facing),
 		.dummy   (k_dummy),
@@ -240,6 +250,7 @@ module gpu3d_front #(
 		.xcovinc (),
 		.ylen    (),
 		.vbx     (),
+		.same    (),
 		.w       (),
 		.z       ()
 	);
@@ -248,8 +259,8 @@ module gpu3d_front #(
 	// ho_ready)
 
 	logic            eb_dv_start;
-	logic [31+YNW:0] eb_dv_num;
-	logic [    24:0] eb_dv_den;
+	logic [    31:0] eb_dv_num;
+	logic [    22:0] eb_dv_den;
 	logic            eu_bb;
 	logic            eu_bf;  // stage 2's edge ends this clock
 	logic [    26:0] ub_inc;
@@ -258,6 +269,7 @@ module gpu3d_front #(
 	logic [9:0] ub_xval, ub_xlen, ub_xcovinc;
 	logic [ 7:0] ub_ylen;
 	logic [ 8:0] ub_vbx;
+	logic        ub_same;
 	logic [15:0] ub_w;
 	logic [23:0] ub_z;
 	logic        b_it_we;
@@ -283,6 +295,7 @@ module gpu3d_front #(
 		.bank    (1'b0),
 		.y,
 		.wbuf    (1'b0),
+		.one_w   (1'b0),
 		.aa      (1'b0),
 		.facing  (1'b0),
 		.dummy   (1'b0),
@@ -323,6 +336,7 @@ module gpu3d_front #(
 		.xcovinc (ub_xcovinc),
 		.ylen    (ub_ylen),
 		.vbx     (ub_vbx),
+		.same    (ub_same),
 		.w       (ub_w),
 		.z       (ub_z)
 	);
@@ -350,7 +364,7 @@ module gpu3d_front #(
 	wire [ 8:0] r_vbx = ar_q[8:0];
 	wire [15:0] r_w = ub_w;
 	wire [23:0] r_z = ub_z;
-	wire [ 8:0] r_rt = 9'd0;
+	wire [ 8:0] r_rt = {8'd0, ub_same};
 
 	// The right slope's record (all but r g b s t, dx, xlen and ylen) goes into u_er0's spare words as stage
 	// 2 finishes it, and is read at the take.
@@ -373,7 +387,7 @@ module gpu3d_front #(
 	wire [ 8:0] rr_vbx = rr_q[RRW-50-:9];
 	wire [15:0] rr_w = rr_q[RRW-59-:16];
 	wire [23:0] rr_z = rr_q[RRW-75-:24];
-	wire [ 8:0] rr_rt = 9'd0;
+	wire [ 8:0] rr_rt = {8'd0, rr_q[0]};
 
 	// Stage 1 takes the left slope when the bank is full and the right once the left is handed over, which
 	// gives the bank back. A left slope's results go into the ring; a right one's make the polygon's (e_res).
@@ -516,8 +530,8 @@ module gpu3d_front #(
 	logic [39:0] tail_word, q_word, q_hi;
 	logic attr_hi;
 
-	// The header is two words: the high one is written after the vertices, with p_wsh in attribute bits 23-21,
-	// which hold nothing.
+	// The header is two words: the high one is written after the vertices, with p_one_w and p_wsh in attribute
+	// bits 30 and 23-21, which hold nothing.
 	always_ff @(posedge clk) begin
 		if (hr_we) begin
 
@@ -538,7 +552,7 @@ module gpu3d_front #(
 		.clk,
 		.we   (hr_we || tail),
 		.waddr({tail ? tail_wa : h_w, tail}),
-		.wdata(tail ? {tail_word[39:33], p_wsh, tail_word[29:0]} : hr_wd[39:0]),
+		.wdata(tail ? {p_one_w, tail_word[38:33], p_wsh, tail_word[29:0]} : hr_wd[39:0]),
 		.raddr({h_sn, s_take}),
 		.rdata(q_word)
 	);
@@ -649,6 +663,11 @@ module gpu3d_front #(
 	// datapath.
 
 	logic l_fill, r_fill;
+	// DS: with blending an edge that the fill rules leave out is drawn all the same where the pixel's own alpha is
+	// below 31. Only two texture formats have such pixels; for the others the edge is not walked.
+	logic [1:0] s_thin;
+	wire        s_blend_tex = dispcnt[0] && dispcnt[3] && !s_wire && !s_ismask &&
+		(s_texparam[28:26] == 3'd1 || s_texparam[28:26] == 3'd6);
 	logic [1:0] l_kind, r_kind;
 	logic             ep_k;  // EdgeParams side being computed
 	// per attribute (r g b s t), left/right after the swap: one a clock
@@ -733,8 +752,12 @@ module gpu3d_front #(
 	wire  [23:0] zl = sw ? e_z[1] : ez0, zr = sw ? ez0 : e_z[1];
 	logic [ 9:0] xdiffx;  // span width
 	logic [22:0] xrecipx;  // the DS's (1<<22)/xdiff
-	logic        linx;  // both ends share w: linear interpolation
-	logic        s_col;  // a one-pixel column between upright edges
+	wire         linx = s_attr[30];  // the polygon has one W: linear interpolation
+	// DS: which way a line faces in the depth test is the sign of its width, from the edge that follows the corners
+	// (s_facing: the left one) to the other. An upright right edge has no pixel of its own; no width and no height
+	// are front, and so are two edges between the same two corners (the right one's record says so).
+	logic s_gt, s_none, s_dot;  // left beyond right; no width; a polygon without height
+	wire  s_front = s_dot || e1_rt[0] || (s_facing ? !s_gt : s_gt || s_none);
 	logic [ 2:0] lin_k;  // linear path: attribute being divided
 	// ceil(2^37/xdiff). The descriptor reads the table's registered output itself: xdiffx holds from SS_FILL
 	// until the next polygon's, so lr_q is the same word from SS_RCP to SS_OUT.
@@ -845,8 +868,8 @@ module gpu3d_front #(
 	localparam int EQB = 10;
 	logic [EQB-1:0] e_q10;
 	gpu3d_div4 #(
-		.NW(32 + YNW),
-		.DW(25),
+		.NW(32),
+		.DW(23),
 		.QB(EQB)
 	) u_div (
 		.clk,
@@ -956,8 +979,7 @@ module gpu3d_front #(
 
 	// W at the span ends, after the swap, for the linear test in SS_FILL
 
-	wire s_drop = s_ismask &&
-		(s_wire ? 5'd31 : s_alpha) <= alpharef;  // DS: shadow masks test alpha once per line
+	wire s_drop = s_wire && s_attr[5:4] == 2'd3 && !s_ismask;  // DS: a shadow of alpha 0 shows nothing
 	// also SS_FILL's fill test (unswapped there: fx_s0 = xs, fx_e0 = xe)
 	wire signed [11:0] xs_l1 = xs + l_len, xe_p1 = xe + 12'sd1;
 
@@ -993,6 +1015,8 @@ module gpu3d_front #(
 					xs   <= sp_a;
 					xe   <= sp_b;
 					sw   <= sp_sw;
+					s_gt   <= e_xval[0] > e_xval[1];
+					s_none <= e_xval[0] == e_xval[1] && e_inc[1] == 0;
 					ep_k <= 1'b0;
 					ss   <= SS_EPS;
 				end
@@ -1036,33 +1060,33 @@ module gpu3d_front #(
 				end
 				SS_FILL: begin
 					// swap, fill rules
-					logic forced, ybm, xne;
+					logic forced, ybm, xne, lf, rf;
 					forced = fill_all || (s_alpha < 31 && dispcnt[3]) || s_wire;
 					ybm    = s_last;
 					xne    = e_vbx[0] != e_vbx[1];
 					xs <= fx_s0;
 					xe <= fx_e0;
 					if (forced) begin
-						l_fill <= 1'b1;
-						r_fill <= 1'b1;
+						lf = 1'b1;
+						rf = 1'b1;
 					end else if (sw) begin
-						l_fill <= (e_neg[1] || !e_xmaj[1]) || (ybm && e_xmaj[1] && xne);
-						r_fill <= (!e_neg[0] && e_xmaj[0]) || (!(e_neg[0] && e_xmaj[0]) && e_inc[1] == 0) ||
+						lf = (e_neg[1] || !e_xmaj[1]) || (ybm && e_xmaj[1] && xne);
+						rf = (!e_neg[0] && e_xmaj[0]) || (!(e_neg[0] && e_xmaj[0]) && e_inc[1] == 0) ||
 							(ybm && e_xmaj[0] && xne);
 					end else begin
-						l_fill <= ((e_neg[0] || !e_xmaj[0]) || (ybm && e_xmaj[0] && xne)) ||
+						lf = ((e_neg[0] || !e_xmaj[0]) || (ybm && e_xmaj[0] && xne)) ||
 							(e_inc[0] == e_inc[1] && xs_l1 == xe_p1);
 
-						r_fill <= (!e_neg[1] && e_xmaj[1]) || (e_inc[1] == 0) || (ybm && e_xmaj[1] && xne);
+						rf = (!e_neg[1] && e_xmaj[1]) || (e_inc[1] == 0) || (ybm && e_xmaj[1] && xne);
 					end
+					l_fill <= lf || s_blend_tex;
+					r_fill <= rf || s_blend_tex;
+					s_thin <= {!rf, !lf};
 					l_kind <= {e_xmaj[sw], e_neg[sw]};
-					r_kind <= {e_xmaj[!sw], e_neg[!sw]};
+					r_kind <= {e_xmaj[!sw], e_xmaj[!sw] ? e_neg[!sw] : e_inc[!sw] == 0};
+					s_dot  <= ps_ylen == 8'd0;
 					xdiffx <= fx_xd;
 
-					// equal W with the low nine bits clear
-					linx   <= (e_w[0] == e_w[1]) && (e_w[0][8:0] == 9'd0);
-					// DS: a column between two upright edges counts as facing front in the depth test
-					s_col  <= e_inc[0] == 0 && e_inc[1] == 0 && xs == xe && !s_ismask;
 
 					at_k   <= 3'd0;
 					ss     <= SS_ATTR;
@@ -1144,8 +1168,9 @@ module gpu3d_front #(
 		ps_line_req <= 1'b0;
 		bk_commit   <= 1'b0;
 		if (rst) begin
-			st      <= S_IDLE;
-			ld_pend <= 1'b0;
+			st        <= S_IDLE;
+			ld_pend   <= 1'b0;
+			prev_mask <= 2'b00;
 		end else begin
 			// the waiting line has drained
 			if (ld_pend && !pipe_lp[ld_y[0]]) begin
@@ -1155,7 +1180,6 @@ module gpu3d_front #(
 			case (st)
 				S_IDLE:
 				if (frame_start && !ld_pend) begin
-					prev_mask  <= 1'b0;
 					y          <= 8'd0;
 					y3         <= 2'd0;
 					lines_done <= 8'd0;
@@ -1177,6 +1201,7 @@ module gpu3d_front #(
 					if (ps_type == 2'd3) st <= S_LDONE;
 					else if (ps_type == 2'd0) begin
 						p_mask   <= (ps_data[31:0] & 32'h3F000030) == 32'h00000030;
+						p_shadow <= ps_data[5:4] == 2'd3;
 						p_toon   <= ps_data[5:4] == 2'd2;
 
 						p_nv     <= ps_data[80:77];
@@ -1195,6 +1220,8 @@ module gpu3d_front #(
 					if (vcnt == 4'd0) vx0 <= ps_vdata[8:0];
 					if (vcnt == 4'd1) vx1 <= ps_vdata[8:0];
 					vxl  <= ps_vdata[8:0];
+					p_w    <= vd_w;
+					p_same <= vcnt == 4'd0 || p_same && vd_w == p_w;
 					for (int i = 1; i < 6; i++) p_nz[i] <= vcnt != 4'd0 && p_nz[i] || ps_vdata[17+4*i+:4] != 4'd0;
 					vcnt <= vcnt + 4'd1;
 					if (vcnt + 4'd1 == p_nv) st <= S_PCHK;
@@ -1228,11 +1255,9 @@ module gpu3d_front #(
 						if (vxl > xr) vr = l;
 						p_dvl     <= vl;
 						p_dvr     <= vr;
-						// DS: a shadow mask clears this line's stencil unless the previously drawn polygon
-						// was a mask too
-						prev_mask <= p_mask;
+						if (p_shadow) prev_mask[y[0]] <= p_mask;
 						clr_x     <= 9'd0;
-						if (p_mask && !prev_mask) st <= S_STCLR;
+						if (p_mask && !prev_mask[y[0]]) st <= S_STCLR;
 						else begin
 							bk_commit <= 1'b1;
 							st        <= S_HDR;
@@ -1325,7 +1350,8 @@ module gpu3d_front #(
 
 		if (ss == SS_RCP) begin
 			sg_ye <= {s_first, s_first || s_last};
-			sg_en <= {r_fill, !s_wire || s_first || s_last, l_fill};
+			// (DS: a shadow mask of alpha 0 is no wire frame)
+			sg_en <= {r_fill, !s_wire || s_ismask || s_first || s_last, l_fill};
 			sg_sb <= {g_x2, g_x1};
 		end
 	end
@@ -1334,23 +1360,17 @@ module gpu3d_front #(
 		fe_desc.attr     = s_attr;
 		fe_desc.texparam = s_texparam;
 		fe_desc.texpal   = s_texpal;
-		fe_desc.facing   = s_facing || s_col;
+		fe_desc.facing   = s_front;
 		fe_desc.wbuf     = s_wbuf;
 		fe_desc.lin      = linx;
 		fe_desc.yedge    = sg_ye;
 		fe_desc.xs       = xs;
 		fe_desc.en       = sg_en;
+		fe_desc.thin     = s_thin;
 		fe_desc.sb       = {sg_sb, xs};
 		fe_desc.se       = {r_lim3, r_lim2, r_lim1};
-		// DS: the X factor uses w >> 8 when either w is >= 0x8000 (the linear test keeps the full w), but not
-		// on W-buffered polygons
-		if (!s_wbuf && (wl[15] || wr[15])) begin
-			fe_desc.wl = wl >> 8;
-			fe_desc.wr = wr >> 8;
-		end else begin
-			fe_desc.wl = wl;
-			fe_desc.wr = wr;
-		end
+		fe_desc.wl       = wl;
+		fe_desc.wr       = wr;
 		fe_desc.xdiff  = xdiffx;
 		fe_desc.xrecip = xrecipx;
 		fe_desc.alt    = a_alt;

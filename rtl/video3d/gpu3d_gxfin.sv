@@ -17,6 +17,7 @@
 //   FX = ((X + W) * vp4 / 2W + vp0) & 1FF,  FY = ((W - Y) * vp5 / 2W + vp3) & FF
 //   z = (Z + W) * 7FFFh / 2W
 // with the operands of FX and FY halved for W > FFFFh. X and Y take 9 quotient bits, three a clock; z 15.
+// A clip group brings X + W, Y + W and Z + W in place of X, Y and Z, and W's half in bit 29 of W.
 // The viewport words are vp0, vp3 + vp5, vp4 and -vp5.
 //
 // It also divides for the clip unit (dv_*).
@@ -88,8 +89,8 @@ module gpu3d_gxf_mul (
 	input  logic  clk,
 	en_i,
 	input  logic signed [16:0] ax,
-	input  logic signed [24:0] ay,
-	input  logic        [23:0] az,
+	input  logic signed [25:0] ay,
+	input  logic signed [24:0] az,
 	output logic        [40:0] p
 );
 `ifdef ALTERA_RESERVED_QIS
@@ -97,7 +98,7 @@ module gpu3d_gxf_mul (
 	cyclonev_mac #(
 		.operation_mode     ("m27x27"),
 		.ax_width           (17),
-		.ay_scan_in_width   (25),
+		.ay_scan_in_width   (26),
 		.az_width           (25),
 		.result_a_width     (54),
 		.operand_source_may ("preadder"),
@@ -114,13 +115,13 @@ module gpu3d_gxf_mul (
 		.aclr   (2'b00),
 		.ax     (ax),
 		.ay     (ay),
-		.az     ({1'b0, az}),
+		.az     (az),
 		.resulta(r)
 	);
 	assign p = r[40:0];
 `else
 	logic signed [16:0] x_r;
-	logic signed [24:0] y_r;
+	logic signed [25:0] y_r;
 	logic signed [24:0] z_r;
 	wire signed  [41:0] sm = 42'(y_r) + 42'(z_r), xm = 42'(x_r);
 	assign p = 41'(sm * xm);
@@ -128,7 +129,7 @@ module gpu3d_gxf_mul (
 		if (en_i) begin
 			x_r <= ax;
 			y_r <= ay;
-			z_r <= {1'b0, az};
+			z_r <= az;
 		end
 `endif
 endmodule
@@ -200,18 +201,16 @@ module gpu3d_gxfin #(
 	output logic [ 1:0] l_cs,
 	output logic        vdot,  // every vertex on one dot and beyond DISP_1DOT_DEPTH
 
-	// dv_q = floor(dv_n * 2^31 / dv_d), dv_n <= dv_d, dv_d > 0; dv_l puts ones, not zeros, in the dividend's
-	// low 31 bits. dv_req reserves the divider rows; dv_busy
-	// falls once they are free. dv_go starts; dv_busy falls when dv_q is ready. dv_take releases the rows
-	// (dv_q stays four more clocks).
+	// dv_q = floor(n * 2^24 / d), n <= d, d > 0. dv_req reserves the divider rows; dv_busy falls once they are
+	// free. Then dv_x is d with dv_gd, and n with dv_go, which starts; dv_busy falls when dv_q is ready. dv_take
+	// releases the rows.
 	input  logic        dv_req,
 	input  logic        dv_take,
+	input  logic        dv_gd,
 	input  logic        dv_go,
-	input  logic        dv_l,
-	input  logic [32:0] dv_n,
-	input  logic [31:0] dv_d,
+	input  logic [31:0] dv_x,
 	output logic        dv_busy,
-	output logic [31:0] dv_q
+	output logic [24:0] dv_q
 );
 
 	// copies of register-file words
@@ -263,13 +262,17 @@ module gpu3d_gxfin #(
 	wire a_col = wa2[2] && !wa2[3];
 	wire a_pool = wa2[8:7] != 2'd0;
 
-	// In a slot group the microcode's words count as a vertex's only outside a job.
-	wire a_we = wa2[10:9] == 2'b01 && (wa2[3] ? wa2[2:1] == 2'd0 : wa2[2:0] != 3'd7) &&
-		(f_u2 || we_m && (a_pool || !job));
+	// In a slot group the microcode's words count as a vertex's only outside a job. A clip group's sums X + W and
+	// Z + W come as words C and E.
+	wire a_sum = wa2[3] && wa2[2];
+	wire a_we = wa2[10:9] == 2'b01 &&
+		(a_sum ? a_pool && !wa2[0] : wa2[3] ? !wa2[1] : wa2[2:0] != 3'd7) && (f_u2 || we_m && (a_pool || !job));
 
 	wire a_bank = a_pool ? lh : !cur[wa2[6:4]];
 
-	wire [8:0] a_adr = {a_bank, wa2[8:4], wa2[3] || wa2[2] && !wa2[1], wa2[1], wa2[0] || wa2[2] && wa2[1]};
+	wire [8:0] a_adr = {
+		a_bank, wa2[8:4], wa2[3] ^ wa2[2] && !(wa2[2] && wa2[1]), wa2[1], wa2[0] || !wa2[3] && wa2[2] && wa2[1]
+	};
 	logic [8:0] b_adr;
 	logic [1:0] b_wl, b_wh;
 	logic [19:0] b_dl, b_dh, ql, qh;
@@ -363,19 +366,22 @@ module gpu3d_gxfin #(
 	//    1 X's              5 X 2                   9 Y 3, W > zdl         13 Z 4; W-buffer z written
 	//    2 X into the DSP   6 X 3, Z's address     10 Z 1, FY written      14 Z 5
 	//    3 X * vp4, Y's     7 Y 1, Z into it, FX   11 Z 2                  15 z written
-	// W is kept twice: d1 for the DSP, d for the divider rows and results.
+	// W is kept twice: d1 for the DSP, d, with its half below, for the divider rows and results.
 	logic [5:0] fg;
 	logic       fa;
-	localparam int RW = 33, QW = 32;
+	localparam int RW = 33, QW = 25;
 	logic [  23:0] d1;
 	logic [RW-2:0] d;
+	logic pc, h1;  // a clip group; its W's half
 	wire  [  24:0] c = {qh[4:0], ql};
 	wire           big1 = d1[23:16] != 8'd0;
 	logic big, wz;
 	wire         gb = big1 && !t[7];
-	wire         dx = d1[0] ^ t[4];
+	wire         dx = pc ? t[4] && !h1 : d1[0] ^ t[4];
 	logic [40:0] p;
-	wire         l_y = c[0] && (dx || !gb), l_z = gb ? c[0] && dx : d1[0];
+	wire         l_y = c[0] && (dx || !gb), l_z = gb ? c[0] && dx : d1[0] && !pc;
+	// a clip group has its sums; only Y + W of a large, odd W still loses 1 of the halved ones
+	wire         l_m = pc && t[4] && gb && d1[0];
 
 	// the factors of X and Y stand 6 bits higher, so that all three quotients start at the same bit
 	wire  [16:0] mx = t[2] ? {2'b00, vp4, 6'd0} : t[4] ? {m5[8], m5, 7'd0} : 17'h07FFF;
@@ -384,8 +390,8 @@ module gpu3d_gxfin #(
 		.clk,
 		.en_i(t[2] || t[4] || t[7]),
 		.ax  (mx),
-		.ay  ({c[24:1], l_y}),
-		.az  ({d1[23:1], l_z}),
+		.ay  ({c[24] && !pc, c[24:1], l_y}),
+		.az  ({l_m, pc ? {23{l_m}} : d1[23:1], l_z}),
 		.p
 	);
 
@@ -395,11 +401,10 @@ module gpu3d_gxfin #(
 	logic [RW-1:0] r;
 	logic [QW-1:0] q;
 	logic dvb;
-	logic [40:15] pr;
+	logic [40:14] pr;
 	logic [14:0] sr;
-	logic dvl;
 	wire pl = t[3] || t[6] || t[9];
-	wire [RW-1:0] dd = {1'b0, d[RW-2:1], d[0] && (zph || !big)};
+	wire [RW-1:0] dd = {1'b0, d[RW-2:2], d[1:0] & {2{zph || !big}}};
 	wire [RW-1:0] a1 = {r[RW-2:0], sr[14]} | RW'(signed'(pr));
 	wire g0 = pr[40] || r[RW-1];
 	wire [RW:0] r1 = {a1, 1'b1} + {dd ^ {RW{!g0}}, !g0};
@@ -422,51 +427,56 @@ module gpu3d_gxfin #(
 		if (t[7] && !wz) oc[7:0] = vp0;
 		if (t[10] && !wz) oc[8:1] = cy;
 		oa        = o_c ? oc : q[14:0];
-		ob        = o_c ? d[23:9] : oc;
+		ob        = o_c ? d[24:10] : oc;
 		{gt, sum} = {1'b0, oa} + {1'b0, ob};
 	end
 
-	wire [5:1] nb = {d[23:20] != 0, d[19:16] != 0, d[15:12] != 0, d[11:8] != 0, d[7:4] != 0};
+	logic      w15;  // bit 15 of W
+	wire [5:1] nb = {d[24:21] != 0, d[20:17] != 0, d[16:13] != 0, d[12:9] != 0, d[8:5] != 0};
+	logic      wz1;  // W is 0, but for a half
 	wire       dvg;
 	always_ff @(posedge clk) begin
 		if (t[4]) fg <= n0;
 		fa <= !rst && (t[4] || fa && !t[10]);
-		if (t[1]) d1 <= {qh[3:0], ql};
+		if (t[1]) begin
+			d1 <= {qh[3:0], ql};
+			pc <= n0[4:3] != 2'd0;
+			h1 <= qh[9] && n0[4:3] != 2'd0;
+		end
 
-		if (t[3] || dvg) begin
-
-			d   <= dvg ? (RW - 1)'(dv_d) : (RW - 1)'(d1);
-			big <= big1 && !dvg;
-			wz  <= d1 == 24'd0 && !dvg;
+		if (t[3] || dv_gd) begin
+			d   <= dv_gd ? dv_x : {7'd0, d1, h1};
+			big <= big1 && !dv_gd;
+			wz1 <= d1 == 24'd0;
+			wz  <= d1 == 24'd0 && !h1 && !dv_gd;
 		end
 		zph <= t[9] || zph && !t[14];
-		r   <= pl ? '0 : dvg ? RW'(dv_n[32:2]) : r3[RW:1];
+		r   <= pl ? '0 : dvg ? RW'(dv_x[31:3]) : r3[RW:1];
 
-		pr  <= pl ? {p[40], p[39] && !t[3], p[38:15]} : '0;
+		pr  <= pl ? {p[40], p[39] && !t[3], p[38:14]} : '0;
 
-		sr  <= pl ? {1'b0, p[14:1]} : dvg ? {dv_n[1:0], {13{dv_l}}} : {sr[11:0], {3{dvl}}};
-		if (dvg) dvl <= dv_l;
+		sr  <= pl ? {1'b0, p[13:0]} : {sr[11:0], 3'd0} | {{3{dvg}} & dv_x[2:0], 12'd0};
 
 		// for W = 0: FX and FY 0, z 3FFFh
 		if (dvg || dvb || t[4] || fa || zph)
 			q <= dvg ? QW'(1) : {q[QW-4:0], wz ? zph && !t[10] : !g1, wz ? zph : !g2, wz ? zph : !g3};
-		if (t[9]) hf <= {nb[3], nb[2], wz, gt};
+		if (t[9]) {hf, w15} <= {nb[3], nb[2], wz1, gt, d[16]};
 	end
 
-	// The clip unit's division, 33 steps on the same rows.
+	// The clip unit's division, 27 steps on the same rows.
 	assign dvg = dv_go;
 
 	logic dst, rbz;
 	wire take = dst && dv_take;
 	assign dv_busy = dst ? dvb : rbz || !d_own;
-	assign dv_q    = q[31:0];
+	assign dv_q    = q;
 	always_ff @(posedge clk) begin
 
 		rbz   <= t0 || |t[13:1];
 
 		d_own <= !rst && (dv_go || dv_req || (dst ? !take : d_own));
 		dst   <= !rst && (dv_go || dst && !take);
-		dvb   <= !rst && (dv_go || dvb && !q[30]);
+		dvb   <= !rst && (dv_go || dvb && !q[24]);
 	end
 
 	// Store port B
@@ -482,7 +492,7 @@ module gpu3d_gxfin #(
 	assign b_wh  = {2{t[10] || t[13] && wbuf || t[15] && !wbuf}};
 
 	assign b_dl  = {nb[5:4], sum[8:1], nb[1], sum[8:0]};
-	assign b_dh  = {hf[3:2], sum, hf[1:0], 1'b0};
+	assign b_dh  = {hf[3:2], sum, hf[1:0], w15};
 
 	// Phase 0: bounds and sort key.
 	logic p0, p1, fin, pend, bon, odp, kw;
@@ -491,6 +501,7 @@ module gpu3d_gxfin #(
 	logic [7:0] ytop, ybot;
 	logic [8:0] xbot;
 	logic [5:1] nz;
+	logic nzb;  // a W has bit 15
 	logic deg, zdr;
 	logic ph;
 	wire  ofree = !(po_valid && !po_ready);
@@ -537,6 +548,7 @@ module gpu3d_gxfin #(
 			xbot <= 9'd0;
 			ib   <= 4'd0;
 			nz   <= '0;
+			nzb  <= 1'b0;
 			deg  <= 1'b0;
 		end else if (bqv) begin
 			if (y_lt) begin
@@ -549,6 +561,7 @@ module gpu3d_gxfin #(
 				ib   <= bqi;
 			end
 			nz  <= nz | {ql[19:18], qh[19:18], ql[9]};
+			nzb <= nzb || qh[0];
 			deg <= deg || qh[2];
 			zdr <= (bqf || zdr && (&m_d[16:0])) && qh[1];
 		end
@@ -573,8 +586,10 @@ module gpu3d_gxfin #(
 	// Phase 1: the header and the records.
 	logic [3:0] pln;
 	logic pwb, m74, m30, sh12, sh8, sh4;
+	logic shh, wlow;  // Z-buffer, all W below 8000h: W in halves; W's low 8 bits count
 	logic ptn;  // toon or highlight
 	logic [3:0] pf;  // red's fraction, for green's place
+	logic pcr;  // the vertex read is of a clip group
 	logic       jb;
 
 	// A second job, or a BEGIN, since phase 1 began: its vertex groups may be written again.
@@ -599,7 +614,9 @@ module gpu3d_gxfin #(
 			pwb  <= wbuf;
 			m74  <= wbuf && !nz[5];
 			m30  <= wbuf && nz[5:4] == 2'd0;
-			sh12 <= nz[5:3] == 3'd0;
+			shh  <= !wbuf && nz[5:4] == 2'd0 && !nzb;
+			wlow <= wbuf || nz[5:4] == 2'd0 && !nzb;
+			sh12 <= wbuf && nz[5:3] == 3'd0;
 			sh8  <= nz[5:3] == 3'b001 || nz[5:1] == 5'd0;
 			sh4  <= nz[5:4] == 2'b01 || nz[5:1] == 5'b00001;
 		end
@@ -635,6 +652,7 @@ module gpu3d_gxfin #(
 		ps <= rs;
 		if (ph && rs == 2'd1) ptn <= qa[5:4] == 2'd2;
 		if (pv && ps == 2'd2) pf <= {qh[19:17], qh[11]};
+		pcr <= lq[4:3] != 2'd0;
 	end
 
 	assign hold = n1_v || p1 && jb2;
@@ -653,13 +671,17 @@ module gpu3d_gxfin #(
 	wire [31:0] h3 = {20'd0, deg || ybot[7:6] == 2'b11 && ybot[5:0] != 6'd0, pwb, face, ybot, ytop[7]};
 
 	// A record's words, by store line (f: colour, a non-zero one filled with four ones below):
-	//   0  {f, blue, zb[8:0], 0, F16}  F16: 16 bits of W from the highest used nibble; zb: W-buffer z
+	//   0  {f, blue, zb[8:0], 0, F16}  zb: W-buffer z, else 0. F16: 16 bits of W, shifted alike in all vertices
+	//      so that none is cut above. W-buffer: from the highest used nibble. Z-buffer: W in halves, or if a vertex
+	//      has 8000h or more, W with its low 8 bits 0
 	//   1  the results {z[14:1], FY bit 8, z[0], FX}
 	//   2  {f, red, x, S16}
 	//   3  {f, green, x, T16}; for toon and highlight {0, 0, red's fraction, x, T16}
 	wire [23:0] w = {qh[3:0], ql};
-	wire [23:0] u = sh8 ? {w[15:0], 8'd0} : sh4 ? {w[19:0], 4'd0} : w;
-	wire [15:0] f = sh12 ? {u[11:0], 4'd0} : u[23:8];
+	wire        wh = qh[9] && pcr;
+	wire [ 8:0] wl = {w[7:0], wh} & {9{wlow}};
+	wire [23:0] u = shh ? {w[14:8], wl, 8'd0} : sh8 ? {w[15:8], wl, 7'd0} : sh4 ? {w[19:8], wl, 3'd0} : w;
+	wire [15:0] f = sh12 ? {u[11:0], wh && !sh8 && !sh4, 3'd0} : u[23:8];
 	wire [ 8:0] zb = {w[8] && pwb, w[7:4] & {4{m74}}, w[3:0] & {4{m30}}};
 	assign ow = ph || pv;
 	assign owk = ph ? (rs == 2'd0 ? 2'd2 : rs == 2'd3 ? 2'd3 : {1'b0, rs[1]}) : ps;

@@ -124,7 +124,7 @@ module gpu3d_fpass (
 	// The neighbours (left, above, below) are compared only by polygon ID and depth, and the lower layer
 	// gives only colour, depth and fog flag: the other bits are latched as 0, so they need no registers.
 
-	localparam logic [LW-1:0] M_BOT = {13'h0, 1'b1, 10'h0, 24'hFFFFFF, 23'h7FFFFF};
+	localparam logic [LW-1:0] M_BOT = {13'h0, 1'b1, 7'h0, 3'b110, 24'hFFFFFF, 23'h7FFFFF};
 
 	logic nx_iss, nx_have;
 	logic bl_iss, bl_have, e_lh, e_lhn, e_acc, ec_done;  // edge marking
@@ -149,8 +149,13 @@ module gpu3d_fpass (
 	// ef: the current pixel has an edge flag; eh: a neighbour so far marks it; bl_go: read the line below
 	wire bl_go = nx_win && nx_have && ef && !eh && !bl_have && !bl_iss && rd_gnt;
 	wire e_rdy = !ef || (eh ? ec_done : bl_have);
-	// the lower layer is read for this pixel (its top has an edge flag, AA on); that read lands at F_3
-	wire b_need = dispcnt[4] && fp_cur[47];
+	// DS: with edge marking alone the last step takes one of the two layers: the lower one under a side edge that
+	// the fill rules leave out, if they give it to the lower one, both are flat or both steep, and the upper one is
+	// neither marked nor under something translucent. The coverage has the upper one's edge (gpu3d_raster).
+	wire e_out = dispcnt[5] && !dispcnt[4] && !fp_cur[64] && fp_cur[53];
+	wire e_low = e_out && fp_bot[48] && fp_bot[49] == fp_cur[56];
+	// the lower layer is read for this pixel (an edge, with antialiasing or left out); that read lands at F_3
+	wire b_need = fp_cur[47] && (dispcnt[4] || e_out);
 
 	// the pass waits for a read it has not made
 	wire e_rdw = (!nx_have && !nx_iss) || (nx_have && ef && !eh && !bl_have && !bl_iss);
@@ -350,21 +355,17 @@ module gpu3d_fpass (
 	};
 
 	assign fog_ln = ln_o;
+	// Which goes out, the lanes' blend, the lower layer or the top one, is known from registers before the lanes'
+	// result (timing). DS: coverage 0 shows the lower pixel, but over a transparent one the top colour stays, with
+	// its alpha 0. Coverage 31 gives factor 128, so each lane returns the top colour with no test.
 	always_comb begin
-		logic [4:0] cov;
-		fp_out = fp_col;
-		cov    = fp_attr[12:8];
-		if (dispcnt[4] && fp_attr[3:0] != 0) begin
-			// coverage 0: the lower pixel. DS: only an opaque one; over a transparent one the top colour
-			// stays, alpha 0.
-			if (cov == 0) fp_out = (fp_bcol[22:18] != 0) ? fp_bcol : {5'd0, fp_col[17:0]};
-			// coverage 31 gives factor 128, so each lane returns the top colour with no test
-
-			else begin
-				if (fp_bcol[22:18] != 0) fp_out[17:0] = ln_o[17:0];
-				fp_out[22:18] = ln_o[22:18];
-			end
-		end
+		logic aa, c0, opaque;
+		aa            = dispcnt[4] && fp_cur[47];
+		c0            = fp_attr[12:8] == 5'd0;
+		opaque        = fp_bcol[22:18] != 5'd0;
+		fp_out[17:0]  = aa && !c0 && opaque ? ln_o[17:0] :
+			(aa ? c0 && opaque : b_need && e_low) ? fp_bcol[17:0] : fp_col[17:0];
+		fp_out[22:18] = aa && !c0 ? ln_o[22:18] : aa || (b_need && e_low) ? fp_bcol[22:18] : fp_col[22:18];
 	end
 
 	// ---- the engine
@@ -526,8 +527,7 @@ module gpu3d_fpass (
 					end
 
 					fm_b <= fz_frac;  // lower-layer density product
-					// the lower layer: AA only, under a top pixel with an edge flag
-					fst  <= (!dispcnt[4] || (!fp_cur[47])) ? F_5 : F_4W;
+					fst  <= b_need ? F_4W : F_5;
 				end
 				F_4W: begin
 					fog_dt <= fog_d;  // lower-layer density

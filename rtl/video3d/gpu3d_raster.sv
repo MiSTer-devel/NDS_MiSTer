@@ -67,9 +67,8 @@ module gpu3d_raster #(
 );
 	// With antialiasing the lower layer is a second RAM beside the top's, read at the same address. An
 	// entry's coverage is split: the low two bits in the top's entry, the high three in the lower layer's at
-	// the same address (written with every push-down; a lower-layer-only write keeps them). The lower layer
-	// is never cleared: it is read only under a top pixel with an edge flag, which (AA on) pushed the old top
-	// down this line.
+	// the same address (written with every push-down; a lower-layer-only write keeps them). Both layers start a
+	// line as the rear plane.
 
 	logic adv_f, adv_m, adv_b;  // P0-P16, P17-P18 and P19-P20 each advance on their own
 	localparam int EN1 = $clog2(EQT + 1), EN2 = $clog2(EQP + 1);
@@ -135,21 +134,24 @@ module gpu3d_raster #(
 	wire [1:0] sl22 = (T22.lp == y[0]) ? s_cur : s_prev;
 	genvar gv_g_lb;
 
-	// The top layer's RAM entry is 60 bits. Edge flags and coverage that are always written as 0 are left
-	// out, the edge flags are one bit (attr 0), and an entry whose alpha is not 31 holds no opaque pixel, so
-	// its opaque ID is the clear plane's and it has no edge; its field holds the alpha instead. The
-	// translucent flag (attr 22) and back-facing bit (attr 4) share the translucent ID's six bits (the ID is
-	// compared only with bit 22 set, bit 4 only with it clear). Layout: {cov[1:0], pid[5:4], bit 22, ID or
-	// bit 4, fog, alpha 31, depth, alpha or {edge, pid[3:0]}, colour}. Without bit 22 the ID's low three bits
-	// are an edge pixel's kind (edge_kind).
+	// The attribute's bits, beside the coverage (12:8), fog (15) and the opaque ID (29:24): 0 an edge pixel; 4 the
+	// last opaque pixel here faced back; 17:16 its edge_kind; 22 something translucent is the last thing drawn
+	// here; 21 a translucent ID counts here, whose number is in u_stencil. In the lower layer too: 1 a side edge
+	// that the fill rules give this pixel, 2 it is flat.
+	// The top layer's RAM entry is 60 bits. An entry whose alpha is not 31 holds no opaque pixel, so its opaque
+	// ID is the clear plane's and it has no edge; its field holds the alpha instead. Layout: {cov[1:0], pid[5:4],
+	// bit 22, bit 21, 00, bits 17, 16, 4, fog, alpha 31, depth, alpha or {edge, pid[3:0]}, colour}. Without
+	// antialiasing the coverage is {flat, given, 0, left out, 0}, see edge_mark.
 
 	localparam int LS = 60;
 	function automatic [LS-1:0] lb_st(input [LW-1:0] e);
 		lb_st = LS'({
 			e[53:52],
 			e[70:69],
-			e[64],
-			e[64] ? e[63:58] : {2'd0, e[60:58], e[51]},
+			e[64:63],
+			2'd0,
+			e[59:58],
+			e[51],
 			e[57],
 			e[22:18] == 5'd31,
 			e[46:23],
@@ -157,8 +159,8 @@ module gpu3d_raster #(
 			e[17:0]
 		});
 	endfunction
-	// The lower layer's entry: {coverage[4:2] (the top's at this address), alpha 31, pid or {0, alpha}, bit
-	// 22, ID or bit 4, fog, depth, colour}. Its own edge flags and coverage are never read.
+	// The lower layer's entry: {coverage[4:2] (the top's at this address), alpha 31, pid or {0, alpha}, bits 22,
+	// 21, 1, 2, 17, 16, 4, fog, depth, colour}. Its own edge flag and coverage are never read.
 	function automatic [59:0] lbb_st(input [LW-1:0] e);
 		logic o;
 		o = e[22:18] == 5'd31;
@@ -167,8 +169,11 @@ module gpu3d_raster #(
 			e[56:54],
 			o,
 			o ? e[70:65] : {1'b0, e[22:18]},
-			e[64],
-			e[64] ? e[63:58] : {2'd0, e[60:58], e[51]},
+			e[64:63],
+			e[48],
+			e[49],
+			e[59:58],
+			e[51],
 			e[57],
 			e[46:23],
 			e[17:0]
@@ -176,18 +181,21 @@ module gpu3d_raster #(
 
 	endfunction
 	function automatic [LW-1:0] lbb_ld(input [59:0] r);
-		logic o, b22;
+		logic o;
 		o = r[56];
-		b22 = r[49];
 		lbb_ld = {
 			o ? r[55:50] : clear_attr1[29:24],
-			b22,
-			b22 ? r[48:43] : {3'd0, r[46:44]},
+			r[49:48],
+			3'd0,
+			r[45:44],
 			r[42],
 			r[59:57],
 			2'd0,
-			!b22 && r[43],
-			4'd0,
+			r[43],
+			1'b0,
+			r[46],
+			r[47],
+			1'b0,
 			r[41:18],
 			o ? 5'd31 : r[54:50],
 			r[17:0]
@@ -195,19 +203,19 @@ module gpu3d_raster #(
 	endfunction
 	function automatic [LW-1:0] lb_ld(input [LS-1:0] r);
 
-		logic o, b22;  // alpha is 31
+		logic o;  // alpha is 31
 		logic [59:0] ra;
 		ra = 60'(r);
 		o = ra[47];
-		b22 = ra[55];
 		lb_ld = LW'({
 			o ? {ra[57:56], ra[21:18]} : clear_attr1[29:24],
-			b22,
-			b22 ? ra[54:49] : {3'd0, ra[52:50]},
+			ra[55:54],
+			3'd0,
+			ra[51:50],
 			ra[48],
 			3'd0,
 			ra[59:58],
-			!b22 && ra[49],
+			ra[49],
 			3'd0,
 			o && ra[22],
 			ra[46:23],
@@ -269,12 +277,18 @@ module gpu3d_raster #(
 	assign lt_bot = lbb_ld(lbb1_q);
 	assign fpb_q  = lbb_ld(lbb1_q);
 
-	// shadow stencil: two lines by y parity, 2 bits a pixel
+	// Shadow stencil, two bits a pixel, and beside it the ID of the last translucent polygon drawn on each layer:
+	// {lower, top, stencil}. Two lines by y parity; the stencil stays from line to line and frame to frame.
 	logic       st_we;
 	logic [8:0] st_waddr;
-	logic [1:0] st_wdata, st_rdata;
-	localparam int STW = 2;
-	wire [STW-1:0] st_q;
+	logic [1:0] st_rdata;
+	localparam int STW = 14;
+	logic [STW-1:0] st_wdata;
+	wire  [STW-1:0] st_q;
+	logic           st_clr;  // the front clears the stencil at clr_x of its line: read ...
+	logic [    8:0] clr_x;
+	logic           stc_v;  // ... and written a clock later, with the IDs as they are
+	logic [    8:0] stc_a;
 	gpu3d_ram #(
 		.W (STW),
 		.AW(9)
@@ -282,8 +296,8 @@ module gpu3d_raster #(
 		.clk,
 		.we   (st_we),
 		.waddr(st_waddr),
-		.wdata(st_wdata[STW-1:0]),
-		.raddr({T20.lp, T20.x}),
+		.wdata(st_wdata),
+		.raddr(st_clr ? {y[0], clr_x[7:0]} : {T20.lp, T20.x}),
 		.rdata(st_q)
 	);
 	assign st_rdata = 2'(st_q);
@@ -313,7 +327,7 @@ module gpu3d_raster #(
 	logic [7:0] fp_y, fp_done;
 	logic clr_we;
 	logic rb_we;
-	wire  fp_clr_ack = fp_clr_req && !pxt_we && !clr_we && !rb_we;
+	wire  fp_clr_ack = fp_clr_req && !pxt_we && !pxb_we && !clr_we && !rb_we;
 	assign fp_line = fp_y;
 	logic       frame_go;
 	logic [7:0] lines_done;
@@ -402,15 +416,15 @@ module gpu3d_raster #(
 		exp5(rb_col[4:0])
 	};
 
-	logic [8:0] clr_x;
 	always_comb begin
+		logic [9:0] ra;  // the rear plane goes into both layers
+		ra = clr_we ? {s_cur, clr_x[7:0]} : rb_we ? {s_cur, rb_x} : fp_clr_addr;
 		lbt_we = pxt_we || clr_we || rb_we || fp_clr_ack;
-		lbt_waddr = pxt_we ? {sl22, T22.x} :
-			clr_we ? {s_cur, clr_x[7:0]} : rb_we ? {s_cur, rb_x} : fp_clr_addr;
+		lbt_waddr = pxt_we ? {sl22, T22.x} : ra;
 		lbt_wdata = pxt_we ? pxt_wdata : rb_we ? rear_entry : clear_entry;
-		lbb_we = pxb_we;
-		lbb_waddr = {sl22, T22.x};
-		lbb_wdata = pxb_wdata;
+		lbb_we = pxb_we || clr_we || rb_we || fp_clr_ack;
+		lbb_waddr = pxb_we ? {sl22, T22.x} : ra;
+		lbb_wdata = pxb_we ? pxb_wdata : rb_we ? rear_entry : clear_entry;
 	end
 
 	logic        pp_tex_req;
@@ -436,7 +450,6 @@ module gpu3d_raster #(
 	logic  [1:0] pipe_lp;
 	logic  [1:0] y3;
 
-	logic        st_clr;
 	gpu3d_front u_front (
 		.clk,
 		.rst,
@@ -952,7 +965,7 @@ module gpu3d_raster #(
 
 	logic [1:0] p18_npal, p19_npal;  // palette reads
 
-	logic [1:0] p18_mix, p19_mix;  // 1: (c0+c1)/2, 2: 5:3, 3: 3:5
+	logic [1:0] p18_mix, p19_mix;  // 1: 1:1, 2: 5:3, 3: 3:5
 	logic p18_c4, p19_c4;  // a 4x4 block in palette mode 1 or 3
 	logic [15:0] p18_tc, p19_tc;  // texel colour when no palette read
 	logic [4:0] p18_ta, p19_ta;  // texel alpha
@@ -961,7 +974,9 @@ module gpu3d_raster #(
 	logic [17:0] p20_hl, p20_tt;  // toon colour and texel, 6 bits per channel
 	logic [22:0] p21_sh, p22_sh;  // shaded pixel {a, b, g, r}
 	logic [23:0] p21_z, p22_z;
-	logic p22_kill, p22_bot;
+	logic p22_kill, p22_bot, p22_low;
+	logic [1:0] p22_sv;  // the stencil at x, with a mask's new bits
+	logic [5:0] p22_tt, p22_tl;  // the translucent IDs at x: top, lower
 	logic [31:0] p22_dattr;  // the destination attribute at plot time
 	logic [LW-1:0] p22_top, p22_lo;  // line-buffer entries read at x
 	logic [10:0] xcov;  // bit 10: past 32 x 32 (coverage saturated; xcov only grows)
@@ -1208,8 +1223,11 @@ module gpu3d_raster #(
 	end
 
 	// ---------------- P19: texel colour from the palette ----------------
+	// DS: a 4x4 block in palette mode 1 or 3 has colours of 6 bits, c0 + c1 or (5 c0 + 3 c1) / 4 where they mix, else
+	// c << 1
 	logic [15:0] tx_col;
-	wire  [ 9:0] mixed_rg;
+	logic [ 5:0] mixed_b;
+	wire  [11:0] mixed_rg;
 	gpu3d_palette_mix_pair u_mix_rg (
 		.first_colour (p19_w0[9:0]),
 		.second_colour(pq_h0[9:0]),
@@ -1228,7 +1246,7 @@ module gpu3d_raster #(
 		sum      = {1'b0, b0} + {1'b0, b1};
 		part     = {1'b0, sum} + {2'b0, heavy};
 		weighted = {2'b0, sum} + {part, 1'b0};
-		if (p19_npal == 2'd2) tx_col = {1'b0, (p19_mix == 2'd1 ? sum[5:1] : weighted[7:3]), mixed_rg};
+		mixed_b  = p19_mix == 2'd1 ? sum : weighted[7:2];
 	end
 
 	// ---------------- P20: shading ----------------
@@ -1245,6 +1263,7 @@ module gpu3d_raster #(
 	// test (polygon alpha 0) are registered at P19 -> P20, so the DSP inputs start at flip-flops (timing).
 
 	logic p20_shdec, p20_wire;
+	logic [4:0] p20_pa;  // the polygon's alpha, registered for the same reason
 
 	wire sh_decal = p20_shdec;
 
@@ -1283,7 +1302,7 @@ module gpu3d_raster #(
 
 	always_comb begin
 		blend  = d20.attr[5:4];
-		palpha = d20.attr[20:16];
+		palpha = p20_pa;
 		talpha = p20_tal;
 
 	end
@@ -1320,73 +1339,78 @@ module gpu3d_raster #(
 
 	// ---------------- P21: depth test, shadow stencil ----------------
 	logic dt_pass, dt_bot;
+	logic dt_low;  // the lower layer's own depth test passes
 	logic [31:0] dt_attr;
 	logic [ 1:0] dt_sv;  // mask: new stencil value
-	// DS depth test. One comparison per layer (one subtract gives the equal window, < and <=); the
-	// destination attribute only picks <= or < (bits 4 and 22).
-	function automatic [4:0] dcmp(input [23:0] dstz, input [23:0] z, input wbuf);
-		// {z < dstz - 1, z <= dstz + 1, equal window, z <= dstz, z < dstz}
+	// DS depth test. One comparison per layer (one subtract gives the equal window, = and <). At equal depth a
+	// line that faces front passes where the last opaque pixel faced back.
+	function automatic [2:0] dcmp(input [23:0] dstz, input [23:0] z, input wbuf);
+		// {equal window, z = dstz, z < dstz}
 		logic signed [25:0] diff;
 		diff = $signed({2'b0, dstz}) - $signed({2'b0, z});
 		// equal window: |diff| <= 255 (W-buffer) or < 512 (Z), from the high bits
 		dcmp[2] = wbuf ? (diff[25:8] == 0 || (&diff[25:8] && diff[7:0] != 0)) :
 			(diff[25:9] == 0 || (&diff[25:9] && diff[8:0] != 0));
-		dcmp[1] = !diff[25];
+		dcmp[1] = diff == 0;
 		dcmp[0] = !diff[25] && diff != 0;
-		dcmp[3] = !diff[25] || &diff;  // diff >= -1
-		dcmp[4] = !diff[25] && diff[25:1] != 0;  // diff > 1
 	endfunction
-	function automatic dsel(input [4:0] c, input [31:0] dstattr, input eq, input facing, input wbuf);
-		if (eq) dsel = c[2];
-		else if (facing && (dstattr & 32'h00400010) == 32'h00000010) dsel = (!wbuf) ? c[3] : c[1];
-		else if (!wbuf && !facing && (dstattr & 32'h00400010) == 32'h00000000) dsel = c[4];
-		else dsel = c[0];
+	function automatic dsel(input [2:0] c, input [31:0] dstattr, input eq, input facing);
+		dsel = eq ? c[2] : c[0] || c[1] && facing && dstattr[4];
 	endfunction
 	// DS: where two polygons share an edge and are equally deep, the one that has the edge's pixels by the fill
 	// rules ends up on top, also if it is drawn later. A left edge has them unless it is X-major and rising, a
-	// right edge only then. edge_kind is {1, slope} on the side that has them (own) or on the other, else 0: the
-	// other's goes into the line buffer, and own passes at equal depth where it finds the same slope. The first
-	// line's inside counts as owning a level edge (3), the last line's as not; that pairs with any X-major slope.
-	function automatic [2:0] edge_kind(input own, input span_t d, input [1:0] part);
+	// right edge only then; of a level edge the first line has them, the last one not. edge_kind is {1, flat} on
+	// the side that has them (own) or on the other, else {0, -}: the other's goes into the line buffer, and own
+	// passes at equal depth where it finds the same, but not with a back face over a front one.
+	function automatic [1:0] edge_kind(input own, input span_t d, input [1:0] part);
 		logic [1:0] k;
 		k = part[1] ? d.rk : d.lk;
-		if (part[0]) edge_kind = ((k == 2'b10) == part[1]) == own ? {1'b1, k} : 3'd0;
-		else edge_kind = d.yedge[0] && d.yedge[1] == own ? 3'd3 : 3'd0;
+		if (part[0]) edge_kind = {((k == 2'b10) == part[1]) == own, k[1]};
+		else edge_kind = {d.yedge[0] && d.yedge[1] == own, 1'b1};
 	endfunction
-	function automatic edge_pair(input [2:0] a, input [2:0] b);
-		edge_pair = a[2] && b[2] ? a[1:0] == b[1:0] : a[1] && b[1];
+	function automatic edge_wins(input [1:0] k, input [31:0] dstattr, input facing);
+		edge_wins = k[1] && dstattr[17] && !dstattr[22] && k[0] == dstattr[16] && (facing || dstattr[4]);
+	endfunction
+	// An opaque pixel's side edge for the last step without antialiasing: {flat, the fill rules give it the pixel,
+	// they leave it out}. An upright right edge counts as given here.
+	function automatic [2:0] edge_mark(input span_t d, input [1:0] part);
+		logic [1:0] k;
+		logic       own;
+		k         = part[1] ? d.rk : d.lk;
+		own       = part[1] ? k[1] != k[0] : k != 2'b10;
+		edge_mark = {k[1], own, !own} & {3{part[0]}};
 	endfunction
 	always_comb begin
 		logic [31:0] ta, ba;
-		logic [2:0] k;
+		logic [1:0] k;
 		logic eq, b0, wb, fc;
-		logic [4:0] ct, cb;
+		logic [2:0] ct, cb;
 		logic t_top, t_bot_ta, t_bot_ba;
 		ta       = e_attr(lt_top);
 		ba       = e_attr(lt_bot);
 		eq       = d21.attr[14];
 		wb       = d21.wbuf;
-		fc       = d21.facing;
+		fc       = d21.facing && d21.attr[5:4] != 2'd3;  // DS: masks and shadows pass only where nearer
 		ct       = dcmp(e_depth(lt_top), p21_z, wb);
 		cb       = dcmp(e_depth(lt_bot), p21_z, wb);
-		t_top    = dsel(ct, ta, eq, fc, wb);
-		t_bot_ta = dsel(cb, ta, eq, fc, wb);
-		t_bot_ba = dsel(cb, ba, eq, fc, wb);
+		t_top    = dsel(ct, ta, eq, fc);
+		t_bot_ta = dsel(cb, ta, eq, fc);
+		t_bot_ba = dsel(cb, ba, eq, fc);
+		dt_low   = t_bot_ba;
 		k        = edge_kind(1'b1, d21, T21.part);
 		if (!eq && d21.attr[5:4] != 2'd3) begin
-			if (ct[1:0] == 2'b10 && !ta[22] && edge_pair(k, ta[18:16])) t_top = 1'b1;
-			if (cb[1:0] == 2'b10 && !ba[22] && edge_pair(k, ba[18:16])) t_bot_ba = 1'b1;
+			if (ct[1] && edge_wins(k, ta, fc)) t_top = 1'b1;
+			if (cb[1] && edge_wins(k, ba, fc)) t_bot_ba = 1'b1;
 		end
-		// mask: stencil bit 0 = top fails, bit 1 = lower fails under an edge; both stay set
-		dt_sv    = st_rdata;
-		if (!t_top) dt_sv = dt_sv | 2'd1;
-		if (ta[3:0] != 0 && !t_bot_ba) dt_sv = dt_sv | 2'd2;
+		// mask: stencil bit 0 = top fails, bit 1 = lower fails, or without antialiasing and an edge the top; both
+		// stay set
+		dt_sv    = st_rdata | {!(dcnt[4] || ta[0] ? t_bot_ba : t_top), !t_top};
 		// shadows: stencil bit 0 picks the layer, bit 1 keeps the edge flags; the attribute tested stays the
 		// top one even on the lower layer
 		b0 = 1'b0;
 		if (d21.attr[5:4] == 2'd3 && !s_mask(d21)) begin
 			b0 = !st_rdata[0];
-			if (!st_rdata[1]) ta[3:0] = 4'd0;
+			if (!st_rdata[1]) ta[0] = 1'b0;
 		end
 		dt_pass = 1'b0;
 		dt_bot  = b0;
@@ -1394,7 +1418,7 @@ module gpu3d_raster #(
 		if (d21.attr[5:4] == 2'd3 && !s_mask(d21) && st_rdata == 0) dt_pass = 1'b0;
 
 		else if (b0 ? t_bot_ta : t_top) dt_pass = 1'b1;
-		else if (ta[3:0] != 0 && !b0 && t_bot_ba) begin
+		else if (ta[0] && !b0 && t_bot_ba) begin
 			dt_pass = 1'b1;
 			dt_bot  = 1'b1;
 			dt_attr = ba;
@@ -1406,26 +1430,30 @@ module gpu3d_raster #(
 	// with the P22 pixel.
 	logic [5:0] p22_src_f;
 
+	// bl: the blended rgb; tid: the last translucent ID drawn on this layer. An opaque pixel leaves that ID as it
+	// is (DS), so the same polygon ID isn't drawn over it again. A shadow also stops at its ID under it. One of
+	// alpha 31 leaves both IDs and the depth as they are.
 	function automatic [LW:0] plot(input [LW-1:0] dst, input span_t d, input [22:0] sh, input [23:0] z,
-								   input logic [17:0] bl);  // bl: the blended rgb
+								   input logic [17:0] bl, input [5:0] tid);
 		// returns {we, entry}
 		logic [31:0] da, na, pa;
 		logic [4:0] sa, dal;
 		logic [22:0] col;
-		logic        shadow;
+		logic        shadow, keep;
 		pa     = s_polyattr(d);
 		shadow = d.attr[5:4] == 2'd3 && !s_mask(d);
+		keep   = &sh[22:18];  // (only a shadow gets here with alpha 31)
 		da     = e_attr(dst);
-		na     = (pa & 32'hE0F0) | ((pa >> 8) & 32'hFF0000) | 32'h400000 | (da & (32'hFF001F0F));
-		if (!da[15]) na[15] = 1'b0;
+		na     = da & 32'hFF609F1F;
+		if (!pa[15]) na[15] = 1'b0;
+		if (!keep) na[22:21] = 2'b11;
 		sa  = sh[22:18];
 		dal = dst[22:18];
 		if (dal == 0) col = sh;
 		else if (dcnt[3]) col = {(sa > dal) ? sa : dal, bl};
 		else col = {(sa > dal) ? sa : dal, sh[17:0]};
-		plot[LW] = !(shadow && !da[22] ?
-					 (da & 32'h3F000000) == (pa & 32'h3F000000) : (da & 32'h7F0000) == (na & 32'h7F0000));
-		plot[LW-1:0] = {a_pack(na), d.attr[11] ? z : e_depth(dst), col};
+		plot[LW] = !(shadow && da[29:24] == pa[29:24] || (shadow ? da[22] : da[21]) && tid == pa[29:24]);
+		plot[LW-1:0] = {a_pack(na), d.attr[11] && !keep ? z : e_depth(dst), col};
 	endfunction
 
 	// The two layers' blends (a translucent pixel on the top layer, and on the lower one under an edge or as
@@ -1470,6 +1498,7 @@ module gpu3d_raster #(
 	logic w_top, w_bot;
 	logic [LW-1:0] w_topd, w_botd;
 	logic [10:0] w_xcov;  // xcov after this pixel
+	logic [5:0] w_tt, w_tl;  // the translucent IDs after it
 
 	assign cv_ra = {d22.ci, T22.part[1]};  // part 1 is the left side (0), part 3 the right (1)
 
@@ -1477,15 +1506,19 @@ module gpu3d_raster #(
 		logic [31:0] attr;
 		logic [ 3:0] edge_f;
 		logic aa_here, opaque;
+		logic [2:0] em;
 		logic [10:0] xc0;
 		logic [ 4:0] cov;
 		logic [LW:0] pt, pb;
 		logic lft;
 		lft     = 1'b0;
-		pt      = plot(p22_top, d22, p22_sh, p22_z, bl_t);
-		pb      = plot(p22_lo, d22, p22_sh, p22_z, bl_b);
+		pt      = plot(p22_top, d22, p22_sh, p22_z, bl_t, p22_tt);
+		pb      = plot(p22_lo, d22, p22_sh, p22_z, bl_b, p22_tl);
+		w_tt    = p22_tt;
+		w_tl    = p22_tl;
 		attr    = '0;
 		aa_here = 1'b0;
+		em      = edge_mark(d22, T22.part);
 		cov     = 5'd0;
 		w_top   = 1'b0;
 		w_bot   = 1'b0;
@@ -1499,11 +1532,14 @@ module gpu3d_raster #(
 		if (T22.covrst) xc0 = 11'(cv_q[19:10]);
 		w_xcov = xc0[10] ? xc0 : 11'({1'b0, xc0[9:0]} + 11'(cv_q[9:0]));
 		edge_f = {3'd0, T22.part != 2'd2 || d22.yedge[0]};
-		opaque = p22_sh[22:18] == 5'd31;
+		opaque = p22_sh[22:18] == 5'd31 && d22.attr[5:4] != 2'd3;  // DS: a shadow is never drawn as opaque
 		if (!(!T22.v || T22.ghost || p22_kill))
 			if (opaque) begin
-				attr    = s_polyattr(d22) | {28'b0, edge_f} | {13'b0, edge_kind(1'b0, d22, T22.part), 16'b0};
-				aa_here = dcnt[4] && (T22.part != 2'd2 || edge_f != 0);
+				attr    = s_polyattr(d22) | {28'b0, edge_f} | {14'b0, edge_kind(1'b0, d22, T22.part), 16'b0};
+				attr[2:1]  = em[2:1];
+				attr[12:8] = dcnt[4] ? 5'd0 : {em[2:1], 1'b0, em[0], 1'b0};
+				attr[21]   = p22_bot ? p22_lo[63] : p22_top[63];
+				aa_here = (dcnt[4] || dcnt[5]) && edge_f[0];
 				if (aa_here) begin
 					// left edge (part 1) or right edge (part 3)
 					lft = T22.part == 2'd1;
@@ -1512,17 +1548,21 @@ module gpu3d_raster #(
 						if (xc0[10]) cov = lft ? 5'd31 : 5'd0;
 						else cov = lft ? xc0[9:5] : 5'(5'd31 - xc0[9:5]);
 					end
-					attr[12:8] = cov;
+					if (dcnt[4]) attr[12:8] = cov;
 					if (!p22_bot) begin
-						// push down (the lower layer's entry carries the new top pixel's coverage[4:2])
+						// push down, with the old top's edge_mark from its coverage. The lower layer's entry carries
+						// the new top pixel's coverage[4:2]
 						w_bot         = 1'b1;
 						w_botd        = p22_top;
-						w_botd[56:54] = cov[4:2];
+						w_botd[49:48] = {p22_lo[56], p22_lo[55] && p22_top[47]};
+						w_botd[56:54] = attr[12:10];
+						w_tl          = p22_tt;
 					end
 				end
 				if (p22_bot) begin
 					w_bot         = 1'b1;
 					w_botd        = {a_pack(attr), p22_z, p22_sh};
+
 
 					w_botd[56:54] = p22_lo[56:54];  // a lower-layer-only write keeps the top's coverage[4:2]
 
@@ -1533,13 +1573,17 @@ module gpu3d_raster #(
 			end else if (p22_bot) begin
 				w_bot  = pb[LW];
 				w_botd = pb[LW-1:0];
+				if (pb[LW] && !(&p22_sh[22:18])) w_tl = d22.attr[29:24];
 			end else begin
-				// translucent on the top layer: blend into the pixel beneath too when the top one is an edge
+				// translucent on the top layer: blend into the pixel beneath too when the top one is an edge, if
+				// it passes the depth test there as well; a shadow of alpha 31 is drawn on one layer only
 				w_top  = pt[LW];
 				w_topd = pt[LW-1:0];
-				if (p22_dattr[3:0] != 0) begin
+				if (pt[LW] && !(&p22_sh[22:18])) w_tt = d22.attr[29:24];
+				if (p22_dattr[0] && p22_low && !(&p22_sh[22:18])) begin
 					w_bot  = pb[LW];
 					w_botd = pb[LW-1:0];
+					if (pb[LW]) w_tl = d22.attr[29:24];
 				end
 			end
 	end
@@ -1548,12 +1592,16 @@ module gpu3d_raster #(
 	assign pxt_wdata = w_topd;
 	assign pxb_wdata = w_botd;
 
-	// stencil: cleared by the input stage (st_clr, which waits until everything before it has drained), set
-	// by mask pixels in P21
+	// stencil: cleared by the input stage (st_clr, which waits until everything before it has drained), changed
+	// by a mask's pixels in P22, as the IDs are by what is drawn
+	always_ff @(posedge clk) begin
+		stc_v <= st_clr && !rst;
+		stc_a <= {y[0], clr_x[7:0]};
+	end
 	always_comb begin
-		st_we    = st_clr || (T21.v && !T21.ghost && s_mask(d21));
-		st_waddr = st_clr ? {y[0], clr_x[7:0]} : {T21.lp, T21.x};
-		st_wdata = st_clr ? 2'd0 : dt_sv;
+		st_we    = stc_v || pxt_we || pxb_we || (T22.v && !T22.ghost && s_mask(d22));
+		st_waddr = stc_v ? stc_a : {T22.lp, T22.x};
+		st_wdata = stc_v ? {st_q[13:2], 2'd0} : {w_tl, w_tt, p22_sv};
 	end
 
 	// ---------------- texture reads of a pixel ----------------
@@ -1570,20 +1618,18 @@ module gpu3d_raster #(
 	wire  [1:0] t17_n = p17_ntex;
 
 	// ---------------- early depth ----------------
-	// A copy of the top layer's depth (top EDB bits), read a clock ahead so its output belongs to the pixel
-	// in
-	// P13. A pixel that is certain to fail the depth test at P21 reads no texture: the pixels between P13 and
-	// the
-	// write can only lower the stored depth, or raise it by 1 each in the +-1 face windows, inside the
-	// margin. The equal-depth mode (attr[14]) never skips; masks and shadow polygons read no texel anyway. No
-	// skip if the copy's address was written that clock or its slot changed.
+	// A copy of the top layer's depth (top EDB bits), read a clock ahead so its output belongs to the pixel in
+	// P13. A pixel that is certain to fail the depth test at P21 reads no texture: the pixels between P13 and the
+	// write can only lower the stored depth, except those of the equal-depth mode (attr[14]), so none skips while
+	// a span of that mode is in the pipeline. Masks and shadow polygons read no texel anyway. No skip if the
+	// copy's address was written that clock or its slot changed.
 	logic       ed_skip13;
 
 	localparam int EDB = 20;
 
 	// An entry with edge flags lets a pixel pass on the lower layer, so it is stored as hiding nothing (all
 	// ones).
-	wire  [   23:0] ed_wz = (lbt_wdata[50:47] != 4'd0) ? 24'hFFFFFF : e_depth(lbt_wdata);
+	wire  [   23:0] ed_wz = lbt_wdata[47] ? 24'hFFFFFF : e_depth(lbt_wdata);
 	logic [EXW-1:0] ed_x12;  // {covrst, part, lp, x} at P12 (the ring tap)
 	gpu3d_lram #(
 		.W (EXW),
@@ -1621,19 +1667,15 @@ module gpu3d_raster #(
 		ed_col <= lbt_we && lbt_waddr == ed_ra;
 		ed_slq <= ed_ra[9:8];
 	end
-	// hidden: z > stored + 1 + margin / 16 (the margin 64, rounded up to the copy's resolution)
-	wire [  EDB:0] ed_z = {1'b0, p13_z[23-:EDB]};
-
-	// Add the margin in the low three bits. The high subtraction compares against that carry; only equal high
-	// parts need the low-bit comparison.
-	wire [    3:0] margin_lo = {1'b0, ed_q[2:0]} + 4'd5;
-	wire [EDB-3:0] depth_hi = {1'b0, ed_z[EDB-1:3]} - {1'b0, ed_q[EDB-1:3]};
-	wire           higher = |depth_hi[EDB-4:1] || (depth_hi[0] && !margin_lo[3]);
-	wire           equal_hi = depth_hi[EDB-4:1] == 0 && depth_hi[0] == margin_lo[3];
-
-	wire           passes_lo = ed_z[2:0] > margin_lo[2:0];
-
-	wire           ed_hid = !depth_hi[EDB-3] && (higher || (equal_hi && passes_lo));
+	wire        ed_hid = p13_z[23-:EDB] > ed_q;
+	logic       eq_in;  // an equal-depth span is in the pipeline: the last one's number
+	logic [3:0] eq_ci;
+	always_ff @(posedge clk)
+		if (rst) eq_in <= 1'b0;
+		else if (sd_load && nx_d.attr[14]) begin
+			eq_in <= 1'b1;
+			eq_ci <= nx_d.ci;
+		end else if (T22.v && T22.last && sp_ci == eq_ci) eq_in <= 1'b0;
 
 	wire           eg_hit = 1'b0;
 
@@ -1641,7 +1683,7 @@ module gpu3d_raster #(
 		d13
 	) && !s_mask(
 		d13
-	) && !d13.attr[14] && !(d13.attr[5:4] == 2'd3) && !ed_col && ed_slq == ed_sl(
+	) && !eq_in && !(d13.attr[5:4] == 2'd3) && !ed_col && ed_slq == ed_sl(
 		ed_x13[8]
 	) && ed_hid && !eg_hit;
 
@@ -1852,8 +1894,12 @@ module gpu3d_raster #(
 			p22_sh    <= p21_shh;
 			p22_z     <= p21_z;
 			p22_src_f <= {1'b0, p21_sh[22:18]} + 6'd1;
-			p22_kill  <= !dt_pass || p21_sh[22:18] <= aref || s_mask(d21);
+			p22_kill  <= !dt_pass || p21_sh[22:18] <= aref || s_mask(d21) ||
+				T21.part[0] && d21.thin[T21.part[1]] && (&p21_sh[22:18]);
 			p22_bot   <= dt_bot;
+			p22_low   <= dt_low;
+			p22_sv    <= s_mask(d21) ? dt_sv : st_rdata;
+			{p22_tl, p22_tt} <= st_q[13:2];
 			p22_dattr <= dt_attr;
 			p22_top   <= lt_top;
 			p22_lo    <= lt_bot;
@@ -2041,6 +2087,7 @@ module gpu3d_raster #(
 
 					p20_wy    <= !tx || p19_ta == 5'd0 ? 6'h20 : {1'b0, ~p19_ta};
 					p20_wire  <= pa == 5'd0;
+					p20_pa    <= pa;
 					vr = p19_sv[5:0];
 					vg = p19_sv[11:6];
 					vb = p19_sv[17:12];
@@ -2062,7 +2109,8 @@ module gpu3d_raster #(
 					p20_sv <= {vb, vg, vr};
 					// highlight adds c << 1 (DS)
 					p20_hl <= {p19_toon[14:10], 1'b0, p19_toon[9:5], 1'b0, p19_toon[4:0], 1'b0};
-					if (p19_c4) begin
+					if (p19_npal == 2'd2) {xb, xg, xr} = {mixed_b, mixed_rg};
+					else if (p19_c4) begin
 						xr = {tx_col[4:0], 1'b0};
 						xg = {tx_col[9:5], 1'b0};
 						xb = {tx_col[14:10], 1'b0};
@@ -2071,7 +2119,8 @@ module gpu3d_raster #(
 						xg = exp5(tx_col[9:5]);
 						xb = exp5(tx_col[14:10]);
 					end
-					p20_tt <= {xb, xg, xr};
+					// DS: a wire frame shows a transparent texel of a palette texture in black
+					p20_tt <= pa == 5'd0 && p19_ta == 5'd0 && p19_npal != 2'd0 ? 18'd0 : {xb, xg, xr};
 
 				end
 			end
@@ -2134,7 +2183,7 @@ module gpu3d_palette_mix_pair (
 	input  logic [9:0] first_colour,
 	second_colour,
 	input  logic [1:0] mode,
-	output logic [9:0] colour
+	output logic [11:0] colour
 );
 	wire [ 2:0] first_weight = mode == 2'd1 ? 3'd4 : mode == 2'd2 ? 3'd5 : 3'd3;
 	wire [ 2:0] second_weight = 3'd0 - first_weight;
@@ -2142,5 +2191,5 @@ module gpu3d_palette_mix_pair (
 	wire [12:0] second_digits = {second_colour[9:5], 3'b000, second_colour[4:0]};
 	// both weighted sums are at most 31 * 8, with no carry from red to green
 	(* multstyle = "dsp" *)wire [15:0] mixed = first_digits * first_weight + second_digits * second_weight;
-	assign colour = {mixed[15:11], mixed[7:3]};
+	assign colour = {mixed[15:10], mixed[7:2]};
 endmodule

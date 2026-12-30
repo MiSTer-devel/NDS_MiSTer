@@ -28,7 +28,7 @@
 //     flight evict each other for ever. Writes on the fabric (wr_*) invalidate the buffered lines.
 //   - main RAM's answers wait for a DS's time (m7_due).
 // Reads wait for the store buffer to drain, so they never pass an older store.
-module nds_arm7_port #(
+module nds_arm7_port import arm_pkg::*; #(
 	parameter int IL = 9,
 	parameter int DL = 7,
 	parameter int IW = 4,
@@ -47,6 +47,10 @@ module nds_arm7_port #(
 	output logic        i_ok,
 	input  logic        i_hs,   // halfword select of this clock's request or answer (arm7_ds pc_f[1])
 	output logic [15:0] i_rhw,  // i_hs ? i_rdata[31:16] : i_rdata[15:0], selected inside the way select
+	input  logic [ 1:0] i_kind, // FK_*
+	input  logic        i_half, // the fetch is a Thumb halfword
+	output logic        i_wait, // code in main RAM is not answered yet: its data must wait
+	input  logic        i_lost, // the core's cycle before only waited for an answer
 	input  logic        d_req,
 	input  logic        d_we,
 	input  logic [ 3:0] d_be,
@@ -79,6 +83,7 @@ module nds_arm7_port #(
 	output logic [ 3:0] f_be,
 	output logic [31:0] f_wdata,
 	output logic        f_lock,  // a SWP's read or write
+	output logic        f_more,  // an STM's next word to main RAM is about to follow: the ARM9 must not come between
 	output logic        f_n8,    // main RAM, VRAM: a block, words on f_rvalid from f_addr to the line's end
 	                             // (main RAM: and around it), f_ack with the last
 	input  logic        f_rvalid,
@@ -316,34 +321,49 @@ module nds_arm7_port #(
 	// While a store to a held line waits, the line answers only a fetch that the core repeats after its
 	// answer: on a DS the two instructions behind a STR were fetched before it stores, the third after.
 	// (In Thumb the third can share the second's word.)
-	wire        i_rep = {i_addr[27:24], i_addr[21:2]} == {ic_r, ic_a};
-	wire        il_hit0 = il_m[0][i_addr[4:2]] && il_a[0] == i_addr[27:5] && !vram_chg && (!wb_il[0] || i_rep && i_hs == ic_hs && ic_ok);
-	wire        il_hit1 = il_m[1][i_addr[4:2]] && il_a[1] == i_addr[27:5] && !vram_chg && (!wb_il[1] || i_rep && i_hs == ic_hs && ic_ok);
-	wire        il_ans = i_req && ireg == 2'd0 && (il_hit0 || il_hit1) && (!i_m || m7_ok && !(i_new && d_new));
+	wire        i_old = i_kind == FK_REPEAT && ic_ok;
+	wire        il_hit0 = il_m[0][i_addr[4:2]] && il_a[0] == i_addr[27:5] && !vram_chg && (!wb_il[0] || i_old);
+	wire        il_hit1 = il_m[1][i_addr[4:2]] && il_a[1] == i_addr[27:5] && !vram_chg && (!wb_il[1] || i_old);
+	wire        il_ans = i_req && ireg == 2'd0 && (il_hit0 || il_hit1) && (!i_m || m7_ok);
 	logic       d_blk;  // a fabric data read was refused the read slot (below)
 	logic [4:0] d_blk_n;
 	wire        d_hit = d_next ? dl_m[d_addr[5:2]] : rb_v;
 
-	// Main RAM is slower on a DS: a first word takes 9 cycles, the last two after its data are there, the
-	// next words of an LDM, STM or straight code 2 each, and a VRAM word 2. m7_due counts the clocks, two to
-	// the cycle, that a DS still needs; an access is answered when 6 are left, as the answer takes 2. While
-	// code runs in main RAM the count goes below 0, because our lines come at once but later than a DS's
-	// words.
+	// Main RAM is slower on a DS. A first word takes 9 cycles, the last two after its data are there, and a
+	// first halfword 8; each halfword that follows on in an LDM, STM or straight code takes 1. Two things end
+	// such a run, so that its next word is a first one again: it began with the last word of a 32-byte block, or
+	// it has lasted 245 cycles (119 words). A VRAM word takes 2 cycles.
+	//   byte 20 24 28 | 32 36:  9 2 2 2 2         byte 28 | 32 36:  9 9 2
+	// m7_due counts the clocks, two to the cycle, that a DS still needs; an access is answered when 6 are left,
+	// as the answer takes 2. The count stops when the memory would be idle: 6 clocks after the answer, or 8 with
+	// code in main RAM, whose next fetch a DS begins in an instruction's last internal cycle and we after it.
+	// It goes below 0 while an answer from anywhere is late, and the next ones from main RAM make up for that,
+	// but not past an I/O access: what others see of the ARM7 is never early.
 	logic signed [6:0] m7_due;
+	logic [ 2:0] m7_t;  // the clocks it still runs
+	logic        m7_w;  // it runs because an answer is awaited
+	logic        m7_l;  // the second clock of a lost cycle
+	logic        m7_one;  // the last access was the first of a run and ends it
+	logic [ 6:0] m7_n;  // words in the code's run
 	logic        dc_v;  // the data access the core repeats is counted
-	logic [21:2] ic_a, ic_nx;  // the last fetch counted, and the word behind it
-	logic        ic_seq;  // nothing came between it and the next fetch
-	logic [27:24] ic_r;  // its region
-	logic        ic_m;  // main RAM
-	logic        ic_hs, ic_ok;  // the last fetch's halfword, and was it answered from a line
+	logic        ic_m;  // the code runs in main RAM
+	logic        ic_ok;  // the last fetch was answered from a line
+	logic        ia_m;  // last cycle's fetch went to main RAM
 	wire         i_m = i_addr[27:24] == 4'h2;
 	wire         d_m = !d_addr[27] && d_addr[25:24] == 2'b10;  // main RAM or VRAM
-	wire         i_new = i_req && i_m && !i_rep;
-	wire         d_new = d_req && d_m && !dc_v;
-	wire         i_seq = ic_seq && i_addr[21:2] == ic_nx;
-	wire  [ 4:0] m7_cost = d_new ? (d_next || d_addr[26] ? 5'd4 : &d_be ? 5'd18 : 5'd16) : i_seq ? 5'd4 : 5'd18;
-	wire signed [6:0] m7_sum = m7_due + ((d_new || i_new) ? $signed({2'b00, m7_cost}) : 7'sd0);
+	wire         i_new = i_req && i_m && (i_kind == FK_NEXT || i_kind == FK_FIRST);
+	wire         i_word = !(i_half && i_hs);  // it begins a word
+	wire         i_1st = i_kind == FK_FIRST || i_word && (m7_one || m7_n == 7'd119);
+	wire  [ 4:0] i_cost = i_1st ? (i_half ? 5'd16 : 5'd18) : i_half ? 5'd2 : 5'd4;
+	wire         d_fab = d_req && dreg == 2'd0;
+	wire         d_new = d_fab && d_m && !dc_v;
+	wire         d_1st = !d_next || m7_one && !d_we && !d_addr[26];
+	wire  [ 4:0] d_cost = !d_1st ? 5'd4 : d_addr[26] ? 5'd0 : &d_be ? 5'd18 : 5'd16;
+	wire signed [6:0] m7_sum = m7_due + (d_new ? $signed({2'b00, d_cost}) : i_new ? $signed({2'b00, i_cost}) : 7'sd0);
 	wire         m7_ok = m7_sum <= 7'sd6;
+	wire         d_ans = (d_we ? st_p || !wb_v : d_hit) && m7_ok;
+	wire         m7_ans = d_fab && d_m ? d_ans : il_ans && i_m;
+	wire         m7_go = d_fab && d_m || i_new || m7_w;
 
 	always_comb begin
 		ihw = 4'd0;
@@ -618,10 +638,15 @@ module nds_arm7_port #(
 			rp_bad  <= 1'b0;
 			m7_due  <= 7'sd0;
 			dc_v    <= 1'b0;
-			ic_seq  <= 1'b0;
+			f_more  <= 1'b0;
+			m7_w    <= 1'b0;
+			m7_l    <= 1'b0;
+			m7_t    <= 3'd0;
+			m7_one  <= 1'b0;
+			m7_n    <= 7'd0;
 			ic_m    <= 1'b0;
-			ic_r    <= 4'd0;
 			ic_ok   <= 1'b0;
+			ia_m    <= 1'b0;
 			il_new  <= 1'b0;
 			ia_v    <= 1'b0;
 			da_v    <= 1'b0;
@@ -733,21 +758,28 @@ module nds_arm7_port #(
 			ckd_a <= inv_addr[17:4];
 
 			// ---- a DS's time for main RAM
-			m7_due <= m7_sum > (ic_m ? -7'sd16 : 7'sd0) ? m7_sum - 7'sd1 : ic_m ? -7'sd16 : 7'sd0;
-			if (d_new) dc_v <= 1'b1;
-			if (i_req && !d_new) begin
-				ic_m <= i_m;
-				ic_a <= i_addr[21:2];
-				ic_r <= i_addr[27:24];
-				ic_nx <= i_addr[21:2] + 20'd1;
-				if (i_new) ic_seq <= 1'b1;
+			// (VRAM's first word is always late here; the words behind it still take 2 cycles each)
+			if (d_fab && d_m && d_addr[26] && d_1st && d_ans) m7_due <= 7'sd5;
+			else if (d_fab && !d_m && !dc_v && m7_due[6]) m7_due <= 7'sd0;
+			else m7_due <= m7_sum - 7'((m7_go || m7_t != 3'd0 || i_lost || m7_l) && m7_sum > -7'sd48);
+			// (a core that is stopped in the middle asks no more: then the others go on)
+			f_more <= d_req ? d_fab && d_m && !d_addr[26] && d_we && (d_more || d_next && wb_v && !st_p) : f_more && da_v;
+			m7_l <= i_lost;
+			m7_w <= m7_go && !m7_ans;
+			if (m7_go && m7_ans) m7_t <= ic_m || i_new ? 3'd7 : 3'd5;
+			else if (m7_t != 3'd0) m7_t <= m7_t - 3'd1;
+			if (d_fab) dc_v <= 1'b1;
+			if (d_new) begin
+				m7_one <= d_1st && d_addr[4:2] == 3'd7;
+			end else if (i_new && (i_word || i_1st)) begin
+				m7_one <= i_1st && i_addr[4:2] == 3'd7;
+				m7_n   <= i_1st ? 7'd1 : m7_n + 7'd1;
 			end
-			else if (i_req && !i_rep) ic_r <= 4'd0;  // not counted yet: it isn't the last one
+			ia_m <= i_req && i_m;
 			if (i_req) begin
-				ic_ok <= il_ans || i_rep && i_hs == ic_hs && ic_ok;
-				ic_hs <= i_hs;
+				ic_m  <= i_m;
+				ic_ok <= il_ans || i_old;
 			end
-			if (d_req) ic_seq <= 1'b0;
 
 			// ---- fabric completion
 			if (busy && f_ack) begin
@@ -895,6 +927,8 @@ module nds_arm7_port #(
 				dl_n <= 2'd0;
 				st_p <= 1'b0;
 				dc_v <= 1'b0;
+				m7_w <= 1'b0;
+				f_more <= 1'b0;
 			end
 			// writes invalidate the fetch lines they hit, by any mirror's address
 			if (wr_mon)
@@ -1008,6 +1042,7 @@ module nds_arm7_port #(
 		endcase
 	end
 	assign i_ok = ia_v && (ia_r == 2'd2 ? ic_hit || ia_er : ia_ok);
+	assign i_wait = ia_m && !ia_ok;
 	assign d_ok = da_v && (da_r == 2'd2 ? (da_w ? da_ok : (dc_hit || da_er) && !da_x) : da_ok);
 endmodule
 

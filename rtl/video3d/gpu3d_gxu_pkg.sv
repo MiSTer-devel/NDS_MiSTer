@@ -95,10 +95,12 @@ package gpu3d_gxu_pkg;
 	//   21 PTRIV   the polygon is wholly outside one plane
 	//   23 FRUN    the finish unit is not done; XARG bit 0 the phase (bounds, records), bit 1 drops the job
 	//   26 MFIT    the vector MAC's RAMs hold every parameter of this matrix command
-	//   28 CLW     XARG bit 2 clear: 0 clip unit not done (starts it; 2: for BOX_TEST), 1 no vertex left or
-	//              out of vertex groups, 3 out of vertex groups. Set: 4 the job is a polygon token's, 5 the
-	//              cull unit rejected it, 6 it kept it, 7 MTX_MODE is 2
-	// All others are always true.
+	//   28 CLW     XARG bit 2 clear: 0 clip unit not done (starts it; 2: with a face of a BOX_TEST), 1 no vertex
+	//              left or out of vertex groups, for a BOX_TEST always true, so that all its faces are done;
+	//              3 never true. Set: 4 the job is a polygon token's, 5 the cull unit rejected it, 6 it kept
+	//              it, 7 MTX_MODE is 2
+	// In a BOX_TEST code 3 (R16) is true if all eight corners are beyond the same planes. All others are always
+	// true.
 	localparam int C_Z = 0;
 	localparam int C_N = 1;
 	localparam int C_C = 2;
@@ -230,7 +232,8 @@ package gpu3d_gxu_pkg;
 	//   NPNV   XSH 1: commit the polygon (acts in O); XSH 0: clear the polygon and vertex counts
 	//   OC     polygon outcome: R[4] rejected, R[3:0] = 4 a quad
 	//   SWAP   the swap is done; start the polygon order's output
-	//   BOX    BOX_TEST result R[0]        TDONE  a test's results are in
+	//   BOX    take a BOX_TEST's result from the clip unit
+	//   TDONE  a test's results are in
 	//   MRES   R is the matrix read's word  OVF   polygon or vertex RAM overflow
 	//   VPOS   R is a transformed position word (for the outcodes)
 	//   O0-O3, PUSHV are not used.
@@ -313,8 +316,8 @@ package gpu3d_gxu_pkg;
 	//   000 projection, 010 position, 020 vector, 030 texture, 040 clip matrix; 050 identity; 060 temporaries
 	//   080 command parameters; 0B0 / 0C0 projection / texture stack
 	//   100 lights, 16 words each; 180 shininess table (128 words)
-	//   200 vertex groups of 16 words (0-3 position, 4-6 colour, 8-9 texcoords): 0-7 the polygon's, the rest
-	//       for clipping; BOX_TEST uses 6, 7 and 16 up
+	//   200 vertex groups of 16 words (0-3 position, 4-6 colour, 8-9 texcoords, A-E for the clip unit): 0-7 the
+	//       polygon's, the rest for clipping; BOX_TEST has its corners in 8-15 (F: outcode) and its cuts from 16
 	//   278 POS_TEST and VEC_TEST results
 	//   400 position stack, 600 vector stack
 	// The LU_, VF_, FF_, PU_, CL_, PX_ and FU_ prefixes name the unit concerned; not every constant is used.

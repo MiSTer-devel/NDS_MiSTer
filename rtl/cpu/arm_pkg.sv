@@ -30,6 +30,9 @@ package arm_pkg;
 	localparam logic [1:0] MO_NONE = 2'd0, MO_LOAD = 2'd1, MO_STORE = 2'd2, MO_CP = 2'd3;
 	localparam logic [1:0] MA_SUM = 2'd0, MA_A = 2'd1, MA_TADDR = 2'd2;
 	localparam logic [1:0] MS_B = 2'd0, MS_H = 2'd1, MS_W = 2'd2;
+	// how an ARM7 fetch follows the one before: the same asked again, the next word or halfword, the first after a
+	// break, one that the chip would not repeat
+	localparam logic [1:0] FK_REPEAT = 2'd0, FK_NEXT = 2'd1, FK_FIRST = 2'd2, FK_AGAIN = 2'd3;
 
 	// temp_addr update
 	localparam logic [1:0] TA_NONE = 2'd0, TA_ADDR = 2'd1, TA_NEXT = 2'd2, TA_BLOCK = 2'd3;

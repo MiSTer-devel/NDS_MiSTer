@@ -35,7 +35,9 @@ module gpu3d_gxeng #(
 	output logic           oc_rej,
 	output logic           oc_quad,
 	output logic           boxres,     // BOX_TEST result
-	output logic           box_out,    // the BOX_TEST at work is wholly outside; until test_done
+	input  logic           tick,       // one clk: ends a DS cycle
+	input  logic           box_on,     // the timing model waits at a BOX_TEST
+	output logic           box_end,    // ... which is over
 	output logic           test_done,  // a test command's results are in
 	output logic [   11:0] ncp,        // RAM_COUNT polygons: every committed one, stored or not
 	output logic [   12:0] ncv,
@@ -194,9 +196,9 @@ module gpu3d_gxeng #(
 	logic        [EAW-1:0] dp_r;
 	logic        [   31:0] R;  // the adder's result
 
-	logic signed [   63:0] acc;  // the clip unit's product
-	logic div_busy, rw_busy;
-	logic [31:0] div_q, rw_q;
+	logic        [   55:0] acc;  // the clip unit's product
+	logic div_busy;
+	logic [24:0] div_q;
 
 	// RAM counts, BOX_TEST result, write address and enable down the pipeline
 	logic [11:0] np_r;
@@ -212,7 +214,6 @@ module gpu3d_gxeng #(
 	// TEXIMAGE_PARAM's texture mode, as of the entry last popped
 	logic [ 1:0] at_m;
 	logic [31:0] vx_q;
-	logic [31:0] x_t1;
 	logic [15:0] at_v                                               [3];  // CurVertex (x, y, z)
 	logic [ 1:0] ds_k;  // the factor the MAC chain takes this clock
 	logic fl_nrm, fl_lv, fl_mat;
@@ -236,7 +237,6 @@ module gpu3d_gxeng #(
 	logic [ 5:0] tk_hidx;  // a state token's handler and parameter
 	logic [31:0] tk_par;
 	logic [11:0] tk_grp;  // a polygon token's vertex groups, 3 bits each
-	logic        tk_nc;  // and its strip parity
 	logic        sp_drained;  // the front has nothing in flight
 
 	// The front's register-file writes. pw_* are its parameter and state words, f_w its vertex words.
@@ -259,7 +259,6 @@ module gpu3d_gxeng #(
 	logic        pu_strip;
 	logic        pu_set_ok;  // there is a group for another vertex
 	logic [11:0] pu_tok;  // the groups of the polygon this vertex completes
-	logic        pu_tnc;
 	logic        pu_q4;
 	logic        pu_vn0;  // no polygon is open
 	logic        pu_bok;  // a BEGIN may be taken: no polygon open, or only a strip's used last pair
@@ -275,17 +274,14 @@ module gpu3d_gxeng #(
 	//   mode 1  TexCoords = (s T0 + t T4 + T8 + T12) >> 12
 	//   mode 2  (tx_n, a NORMAL) Raw + ((N.x T0 + N.y T4 + N.z T8) >> 21)
 	//   mode 3  (tx_v, a vertex) Raw + ((V.x T0 + V.y T4 + V.z T8) >> 24), before its own transform
-	// In mode 3 the TEXCOORD latches must still hold what the last TEXCOORD or NORMAL made them: the result
-	// takes their place only while the vertex's two words are queued (t3_c, t3_h, t3_r).
+	// Each result stays the current one until the next, also for vertices in another mode.
 	logic [ 2:0] tx_k;
 	wire         tx_on = tx_k != 3'd0 && tx_k <= 3'd4;
 	wire         tx_hold = tx_k != 3'd0 && tx_k != 3'd7;
 	logic        tx_n;
 	logic tx_v, t3_d, t3_w;
-	logic t3_h, t3_r;
 	wire t3_s = tx_v && tx_k == 3'd4;
 	localparam logic [2:0] TX_S = 3'd6;
-	wire t3_c = tx_v && tx_k == TX_S;
 	logic [9:0] tx_nz;
 
 	wire [31:0] tx_mb = tx_n ? (tx_k == 3'd1 ? 32'(signed'(Pf[9:0])) : tx_k == 3'd2 ?
@@ -336,11 +332,13 @@ module gpu3d_gxeng #(
 	logic [1:0] fu_owk;
 
 	// The clip unit runs while the microcode waits at jc CLW.
-	logic cl_fin, cl_none, cl_ovf, cl_rd, cl_cw, cl_cwn, cl_mo, cl_ds, cl_dl, cl_dr, cl_dt;
+	logic       bx_w, bx_vis;  // BOX_TEST's handler is at work; a face left something
+	logic       bx_same, bx_last, bx_none;  // the corners so far have one outcode; the last came; all are out
+	logic [5:0] bx_and;
+	logic cl_fin, cl_none, cl_ovf, cl_rd, cl_cw, cl_cwn, cl_mo, cl_mg, cl_ds, cl_dd, cl_dr, cl_dt;
 	logic [10:0] cl_ra, cl_cwa;
 	logic [9:0] cl_rb;
-	logic [31:0] cl_cwd, cl_ma, cl_mb, cl_dden;
-	logic [63:0] cl_dnum;
+	logic [31:0] cl_cwd, cl_ma, cl_mb, cl_dx;
 	logic [19:0] fu_lla;
 	logic [ 3:0] fu_lln;
 	logic [ 1:0] fu_lcs;
@@ -356,7 +354,7 @@ module gpu3d_gxeng #(
 			C_Z:     cond = R[0];
 			C_N:     cond = R[12];
 			C_C:     cond = R[13];
-			C_LT:    cond = R[16];
+			C_LT:    cond = bx_w ? bx_none : R[16];
 			C_BIT:   cond = n_sel;
 			C_A63:   cond = cu_mm[0];
 			C_AZ:    cond = cu_mm[1];
@@ -388,7 +386,7 @@ module gpu3d_gxeng #(
 			C_CLW:
 			cond = a_xarg[2] ?
 				(&a_xarg[1:0] ? cu_mm2 : cu_job && (a_xarg[1:0] == 2'd0 || cu_got && cu_jrej == a_xarg[0])) :
-				(!a_xarg[0] ? !(cl_fin || box_out) : a_xarg[1] ? cl_ovf && !box_out : cl_none || cl_ovf || box_out);
+				(!a_xarg[0] ? !cl_fin : !a_xarg[1] && (cl_none || cl_ovf || bx_w));
 			C_PFIT: cond = 1'b1;
 
 			C_PTF: cond = 1'b1;
@@ -473,7 +471,7 @@ module gpu3d_gxeng #(
 
 	assign fp_txn = fl_nrm && at_m == 2'd2;
 	always_ff @(posedge clk) begin
-		if (rst || ff_tx1 || fp_txn || t3_d || t3_r) begin
+		if (rst || ff_tx1 || fp_txn || t3_d) begin
 			tx_n <= !rst && fp_txn;
 			tx_v <= !rst && t3_d;
 		end
@@ -687,6 +685,7 @@ module gpu3d_gxeng #(
 	logic [31:0] vp0;  // VTX_16's first word
 	wire [2:0] ffk_n = ff_col ? 3'd0 : ff_tex ? 3'd1 : e_hidx == FF_HV16 ? 3'd2 : e_hidx == FF_HV10 ? 3'd3 :
 		e_hidx == FF_HVXY ? 3'd4 : e_hidx == FF_HVXZ ? 3'd5 : e_hidx == FF_HVYZ ? 3'd6 : 3'd7;
+	logic ftr_o, ftr_m;  // a TEXCOORD in mode 2: only the raw values, the result is the last NORMAL's
 	assign fft_m = ffk_m == 3'd1;
 	assign fft_o = ffw_o && ffk_o == 3'd1;
 	assign ffv_m = ffk_m >= 3'd2;
@@ -732,8 +731,9 @@ module gpu3d_gxeng #(
 		ffk_o <= ffk_n;
 		ffw_m <= !rst && ffw_o;
 		ffk_m <= ffk_o;
-		if (t3_c) ffd_m <= {at_t[1], at_t[0]};
-		else if (!t3_h) ffd_m <= Pp;
+		ftr_o <= at_m == 2'd2;
+		ftr_m <= ftr_o;
+		ffd_m <= Pp;
 		if (vp0_e) vp0 <= e_data[31:0];
 		if (rf_we) begin
 
@@ -755,11 +755,11 @@ module gpu3d_gxeng #(
 		if (tx_k == TX_S) at_t[0] <= tx_t0f;
 		if (tx_k == 3'd7) at_t[1] <= tx_t1;
 
-		if (ffw_m && fft_m || t3_r) begin
+		if (ffw_m && fft_m && !ftr_m) begin
 
 			at_t[0] <= ffd_m[15:0];
 			at_t[1] <= ffd_m[31:16];
-		end else if (ffw_m && !ffv_m) begin
+		end else if (ffw_m && !ffv_m && !fft_m) begin
 			at_f    <= 4'd0;
 			at_c[0] <= ffd_m[4:0];
 			at_c[1] <= ffd_m[9:5];
@@ -770,8 +770,6 @@ module gpu3d_gxeng #(
 			at_t[1] <= '0;
 		end
 	end
-
-	assign x_t1 = {{16{at_t[1][15]}}, at_t[1]};
 
 	gpu3d_gxrf u_rf (
 		.clk,
@@ -923,12 +921,11 @@ module gpu3d_gxeng #(
 		.vdot   (fu_zdr),
 		.dv_req (cl_dr),
 		.dv_take(cl_dt),
+		.dv_gd  (cl_dd),
 		.dv_go  (cl_ds),
-		.dv_l   (cl_dl),
-		.dv_n   (cl_dnum[63:31]),
-		.dv_d   (cl_dden),
-		.dv_busy(rw_busy),
-		.dv_q   (rw_q)
+		.dv_x   (cl_dx),
+		.dv_busy(div_busy),
+		.dv_q   (div_q)
 	);
 	assign fu_rb = '0;
 
@@ -992,7 +989,7 @@ module gpu3d_gxeng #(
 		.wd  (f_wd),
 		.push(cu_push),
 		.pg  (cu_pg),
-		.pa  (ca67),
+		.pa  (st && nc ? {ca67[0], ca67[1]} : ca67),
 		.land(cu_land),
 		.dead(owe != 3'd0 || out && jend),
 		.take(v_in || cu_vv && owe != 3'd0),
@@ -1002,7 +999,7 @@ module gpu3d_gxeng #(
 	);
 
 	// The clip unit
-	wire cl_run = a_nx == NX_JC && a_cond == C_CLW && !a_xarg[0] && !a_xarg[2] && !box_out;
+	wire cl_run = a_nx == NX_JC && a_cond == C_CLW && !a_xarg[0] && !a_xarg[2];
 
 	gpu3d_gxclip1 u_cl (
 		.clk,
@@ -1016,6 +1013,12 @@ module gpu3d_gxeng #(
 		.run  (cl_run),
 		.box  (a_xarg[1]),
 		.can  (!we_o && !we_m && !cl_cw),
+		.tick,
+		.bx_on (box_on),
+		.bx_and,
+		.bx_none(bx_o8),
+		.bx_end(box_end),
+		.bx_vis,
 		.fin  (cl_fin),
 		.none (cl_none),
 		.ovf  (cl_ovf),
@@ -1029,15 +1032,15 @@ module gpu3d_gxeng #(
 		.cwa  (cl_cwa),
 		.cwd  (cl_cwd),
 		.mo   (cl_mo),
+		.mg   (cl_mg),
 		.mao  (cl_ma),
 		.mbo  (cl_mb),
-		.acc  (acc),
+		.acc,
 		.dr   (cl_dr),
 		.dt   (cl_dt),
+		.dd   (cl_dd),
 		.ds   (cl_ds),
-		.dl   (cl_dl),
-		.dnum (cl_dnum),
-		.dden (cl_dden),
+		.dx   (cl_dx),
 		.dbusy(div_busy),
 		.dq   (div_q)
 	);
@@ -1185,15 +1188,20 @@ module gpu3d_gxeng #(
 		end
 	end
 
-	// A BOX_TEST whose eight vertices (groups 8-15) are all beyond one plane, by the rule of the trivial reject
-	// (pu_triv), needs no clipping: nothing would be left of any face.
-	logic [6:0] bx_all;
-	logic       bx_end;
+	// BOX_TEST's handler. All six faces go to the clip unit, as on a DS, which times them: the jump that leaves after
+	// the first one in view (C_CLW) is never taken, and the one for a face inside (C_LT) only if all eight corners
+	// (groups 8-15) are beyond the same planes: then no face is cut, nothing is in view, and the unit knows the time.
+	// bx_and: the planes that all of a face's corners are beyond, from the outcodes that the handler reads for A_OCM;
+	// before that the first corner's outcode.
+	wire bx_o8 = bx_last && bx_same && bx_and != 6'd0;
 	always_ff @(posedge clk) begin
-		if (vwe && vg[4:3] == 2'b01)
-			bx_all <= {vstrong & {6{vok}} & PU_TRIVM, vweak[2]} & (bx_all | {7{vg[2:0] == 3'd0}});
-		bx_end  <= !rst && vwe && vg == 5'd15;
-		box_out <= !rst && out_m != O_TDONE && (box_out || bx_end && bx_all != 7'd0);
+		bx_w <= !rst && (vwe && vg[4:3] == 2'b01 || bx_w && out_m != O_TDONE);
+		if (vwe && vg[4:3] == 2'b01) bx_same <= vg[2:0] == 3'd0 || bx_same && vweak == bx_and;
+		bx_last <= !rst && vwe && vg == 5'd15;
+		bx_none <= !rst && (bx_o8 || bx_none && out_m != O_TDONE);
+		if (vwe && vg == 5'd8) bx_and <= vweak;
+		else if (cl_run && cl_fin || bx_last) bx_and <= 6'h3F;
+		else if (n_md == 2'd2 && n_xl == 2'd1) bx_and <= bx_and & qa[5:0];
 	end
 
 	// POS_TEST and VEC_TEST results are copied into a small RAM as written, for reads that do not stop the
@@ -1229,8 +1237,8 @@ module gpu3d_gxeng #(
 	// The polygon unit: assembles vertices into polygons. A polygon completes at its third or fourth vertex;
 	// strips reuse the last two. It keeps every group's outcodes and gives the polygon's list, its combined
 	// outcodes and the trivial reject, which the microcode reads as registers (PS). pm: polygon type; vn:
-	// vertices in the open polygon; s: slot -> list position, rotated as the DS reorders strip vertices; nc:
-	// strip parity; lr: the next strip polygon reuses two of this one's vertices; cs: how many this one
+	// vertices in the open polygon; s: slot -> list position, rotated as a strip moves on; nc: strip parity;
+	// lr: the next strip polygon reuses two of this one's vertices; cs: how many this one
 	// reuses.
 	logic [1:0] pm, vn;
 	logic nc, lr, cs;
@@ -1251,7 +1259,6 @@ module gpu3d_gxeng #(
 	logic [2:0]       pcq   [4];
 	logic [1:0] pqr, pqw;
 
-	logic jnc;
 	logic s_tp_d;
 	always_ff @(posedge clk) s_tp_d <= !rst && s_tp;
 
@@ -1351,28 +1358,22 @@ module gpu3d_gxeng #(
 	// clipped or its vertex count changed.
 	assign cm_inc = cm_ln - {2'd0, cm_cs} + ((cm_ln != cm_vlim || cm_clpv) ? {2'd0, cm_cs} : 4'd0);
 
-	// The vertices the next strip polygon reuses: (3, 2) of a quad strip, (2, 1) of a triangle strip at odd
-	// parity, (0, 2) at even, if this one was not clipped.
-	wire cm_par = jnc;
-
-	assign cm_p0 = jpm[0] ? cm_la[3] : cm_par ? cm_la[2] : cm_la[0];
-	assign cm_p1 = jpm[0] ? cm_la[2] : cm_par ? cm_la[1] : cm_la[2];
+	// The vertices the next strip polygon reuses: (3, 2) of a quad strip, (1, 2) of a triangle strip, if this one
+	// was not clipped.
+	assign cm_p0 = jpm[0] ? cm_la[3] : cm_la[1];
+	assign cm_p1 = cm_la[2];
 
 	assign cm_reuse = jpm[1] && !cm_clpv && cm_ln == cm_vlim && {2'b01, cm_p0, 4'd0} < PU_POOL0 &&
 		{2'b01, cm_p1, 4'd0} < PU_POOL0;
 
 	assign cm_o = b_out == 4'(O_NPNV) && b_xsh == 3'd1;
 
-	// The DS's vertex order in strips: triangle strips swap the first two before an odd polygon, quad strips
-	// the last two.
+	// The DS's vertex order in strips: a triangle's as the vertices came, so every second one runs the other way
+	// round (odd); a quad has its last two swapped.
 	wire st = pm == 2'd2, sq = pm == 2'd3;
 	logic [1:0] pre[4], post[4];
 	always_comb begin
 		for (int k = 0; k < 4; k++) pre[k] = s[k];
-		if (st && nc) begin
-			pre[0] = s[1];
-			pre[1] = s[0];
-		end
 		if (sq) begin
 			pre[2] = s[3];
 			pre[3] = s[2];
@@ -1414,7 +1415,6 @@ module gpu3d_gxeng #(
 	assign pu_x2    = gb(eg[1]);
 	assign pu_strip = pm[1];
 	assign pu_tok   = {eg[3], eg[2], eg[1], eg[0]};
-	assign pu_tnc   = st ? !nc : nc;
 
 	// the microcode's polygon job has ended
 	assign je       = a_nx == NX_DISP && upc == A_SUBPR;
@@ -1425,7 +1425,7 @@ module gpu3d_gxeng #(
 		fm_l = 8'd0;
 		for (int k = 0; k < 4; k++)
 
-		if (jst4 ? (jq ? k < 2 : k == (jnc ? 0 : 1)) : k < 3 || jq) fm_l[pl[k]] = 1'b1;
+		if (jst4 ? k == 0 || jq && k == 1 : k < 3 || jq) fm_l[pl[k]] = 1'b1;
 
 	end
 	always_ff @(posedge clk) fm_q <= fm_l;
@@ -1513,9 +1513,7 @@ module gpu3d_gxeng #(
 
 			if (s_tp) begin
 				for (int k = 0; k < 4; k++) pl[k] <= tk_grp[3*k+:3];
-				jnc <= tk_nc;
 			end
-			if (pu_step && pu_done) jnc <= pu_tnc;
 			begin
 				logic al_, fr_, ps_;
 				al_ = rg && (pu_step || pu_fs);
@@ -1573,10 +1571,6 @@ module gpu3d_gxeng #(
 		if (rst) oc <= '0;
 	end
 
-	// The divider is the finish unit's.
-	assign div_busy = rw_busy;
-	assign div_q    = rw_q;
-
 	// A: the clip unit's 32 x 32 multiply, in two DSP blocks
 	logic [31:0] p_hh, p_ll;
 	logic [33:0] p_x;
@@ -1584,6 +1578,7 @@ module gpu3d_gxeng #(
 	gpu3d_mul32 u_m (
 		.clk,
 		.en(cl_mo),
+		.eg(cl_mg),
 		.d (cl_ma),
 		.g (cl_mb),
 		.hh(p_hh),
@@ -1591,7 +1586,7 @@ module gpu3d_gxeng #(
 		.x (p_x)
 	);
 
-	always_ff @(posedge clk) acc <= {{p_hh, p_ll[31:16]} + {{14{p_x[33]}}, p_x}, p_ll[15:0]};
+	always_ff @(posedge clk) acc <= {{p_hh[23:0], p_ll[31:16]} + {{6{p_x[33]}}, p_x}, p_ll[15:0]};
 
 	// The vertex front: what it does with the head entry.
 	wire k_col = !mp && e_hidx == FF_HCOLOR;
@@ -1695,7 +1690,6 @@ module gpu3d_gxeng #(
 	assign tk_hidx = qh[37:32];
 	assign tk_par  = qh[31:0];
 	assign tk_grp  = qh[11:0];
-	assign tk_nc   = qh[12];
 
 	// no vertex popped in the last four clocks
 	wire        h_far = hc0 || hc >= 4'd5;
@@ -1976,8 +1970,6 @@ module gpu3d_gxeng #(
 			wc <= wc + 5'(wq_we) - 5'(fgo);
 		end
 	end
-	assign t3_h = tx_v && (hc == 4'd4 || hc == 4'd5 || hc == 4'd3);
-	assign t3_r = tx_v && hc == 4'd6;
 	always_ff @(posedge clk) begin
 		if (rst) hc <= 4'd0;
 		else if (fp_vs && !v_t3 || t3_s) hc <= 4'd1;
@@ -2056,7 +2048,7 @@ module gpu3d_gxeng #(
 		q_h,
 		e_data[31:16],
 		tp_q ? {pu_strip, pu_fst} : e_data[15:14],
-		tp_q ? {pu_q4, pu_tnc, pu_tok} : k_beg ? {5'd0, pu_strip, pu_opn} : e_data[13:0]
+		tp_q ? {pu_q4, 1'b0, pu_tok} : k_beg ? {5'd0, pu_strip, pu_opn} : e_data[13:0]
 	};
 
 	assign cu_push = tp_q;
@@ -2223,6 +2215,7 @@ module gpu3d_gxeng #(
 			// The RAMs' copies of register-file words, one a clock.
 			wire         hs = ffw_m && fft_m;
 			logic        tp;
+			logic [15:0] tr;  // a TEXCOORD's T, written after its S
 			wire  [ 3:0] wn = ln_wa[3:0];
 			wire         w_ct = ln_we && (ln_wa[10:4] == FF_A_CLIP[10:4] || ln_wa[10:4] == FF_A_TEX[10:4]);
 			wire         w_p = ln_we && ln_wa[10:4] == FF_A_POS[10:4];
@@ -2231,7 +2224,7 @@ module gpu3d_gxeng #(
 			wire         w_m = sm_we && (!s_ch ? sm_wa[3:2] == 2'd0 : !s_33 || sm_r != 2'd3);
 			wire         wl = w_ct || w_p || w_t || w_r || w_m;
 			wire         tg = tp && !hs && !wl;
-			wire  [15:0] wh = hs ? ffd_m[15:0] : x_t1[15:0];
+			wire  [15:0] wh = hs ? ffd_m[15:0] : tr;
 			wire  [31:0] wd = hs || tg ? {{4{wh[15]}}, wh, 12'd0} : rf_wd;
 			logic [ 1:0] wk;
 			logic [ 4:0] wa;
@@ -2252,7 +2245,10 @@ module gpu3d_gxeng #(
 					wa = !s_ch ? {3'd4, sm_wa[1:0]} : {s_33 ? 3'd4 : 3'd3, sm_r};
 				end
 			end
-			always_ff @(posedge clk) tp <= !rst && (hs || tp && !tg);
+			always_ff @(posedge clk) begin
+				tp <= !rst && (hs || tp && !tg);
+				if (hs) tr <= ffd_m[31:16];
+			end
 			wire [3:0][31:0] dv;
 			genvar k;
 			for (k = 0; k < 4; k++) begin : g_m
@@ -2437,7 +2433,7 @@ module gpu3d_gxeng #(
 					swap_ack <= 1'b1;
 					sort_go  <= 1'b1;
 				end
-				O_BOX:   box_r <= R[0];
+				O_BOX:   box_r <= bx_vis;
 				O_TDONE: test_done <= 1'b1;
 				O_MRES:  mrd_ack <= 1'b1;
 				O_OVF:   ovf_set <= 1'b1;

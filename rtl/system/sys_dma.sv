@@ -1,20 +1,23 @@
 // The eight DS DMA channels (ARM9 0..3, ARM7 0..3; k = cpu*4 + channel) in one engine.
 // SAD, DAD, CNT and the fill words live in nds_sys's register RAM, read here through a granted
-// port (CPU reads first). The working state {chunk, remaining, DAD[27:3], SAD[27:3]} is in a
-// work RAM, with the address bits 2-0 and the latched address controls in a small table beside
-// it. CNT reads take bit 31 from the enable flop.
-// The engine loads a channel (CNT with the work row, then SAD/DAD), runs units on the memory
-// port, and saves the row when the channel finishes, ends a 112-word GX FIFO chunk, or is
-// preempted at a unit boundary by a higher-priority channel (lower number on the same CPU; any
-// ARM9 channel before any ARM7 one). A unit is a read and a write, each held until m_ack, so the
-// memory port sets a transfer's timing and wait states.
-// The write that enables a channel also copies SAD/DAD into the work RAM: they are read in the
-// CNT write's clock and written in the next, ahead of any engine save.
+// port (CPU reads first). Each channel's working state has a row in a work RAM and a small table
+// beside it. CNT reads take bit 31 from the enable flop.
+// As on a DS, no time passes between two channels: the first unit of the next one follows the last
+// unit of the one before as closely as a unit of its own would. So a start is made ready beside the
+// running channel, and the best channel that is ready waits at the work RAM's output:
+//   start -> loader: count and reloaded addresses into the row -> ready -> pick -> engine
+//                                                             the row <- broken off <-'
+// The engine runs units on the memory port. At a unit's end it changes over if the channel is
+// finished, has sent a chunk of 112 GX FIFO words, or a channel ahead of it is ready: a lower number
+// on the same CPU, or the other CPU's by the main RAM priority (`first`). A unit is a read and a
+// write, each held until m_ack, so the memory port sets a transfer's timing and wait states.
+// The write that enables a channel also copies SAD/DAD into its row: they are read in the CNT
+// write's clock and written in the next.
 // An HBlank start waits (`due`) until the 2D engine no longer needs what it would change: registers for
-// some hundred clocks, palette, OAM and VRAM for most of a line. A DS has done the transfer by then, so
-// if the ARM9 writes the CNT of a waiting channel, it halts until the transfer is over, which still goes
-// by the old CNT (`old_*`). The same for either CPU's write that meets a start before the engine has read
-// CNT.
+// some hundred clocks, palette, OAM and VRAM for most of a line. One to main RAM or WRAM doesn't wait. A
+// DS has done the transfer by then, so if the ARM9 writes the CNT of a waiting channel, it halts until the
+// transfer is over, which still goes by the old CNT (`old_*`). The same for either CPU's write that meets
+// a start before the loader has read CNT.
 // Addresses are 28 bits. CNT takes halfword and word writes only; byte writes are ignored, and
 // nds_sys applies the same rule to its copy.
 module sys_dma (
@@ -38,6 +41,7 @@ module sys_dma (
 	input  logic       hb_mem,
 	input  logic [7:1] stop9,   // pulses: clear the enables of channels in that mode (3, 4)
 	input  logic [3:1] trig7,   // pulses: 1 VBlank, 2 DS card, 3 wifi/GBA slot
+	input  logic       prio7,   // EXMEMCNT bit 15: the ARM7 goes first in main RAM
 	// memory port: request held until ack; 16-bit data in [15:0]
 	output logic        m_req,
 	output logic        m_we,
@@ -49,6 +53,7 @@ module sys_dma (
 	output logic        m_unit,  // m_addr is the source, m_dst the destination, one ack for both
 	output logic [31:0] m_dst,
 	output logic        m_pair,  // the request is two 16-bit units (m_size32 is set)
+	output logic        m_new,  // the unit begins a burst in main RAM: the channel's first, or the address doesn't count up
 	output logic  [1:0] m_ln,    // more 32-byte lines the run reaches (3: or more); main RAM going up only
 	output logic [31:0] m_wdata,
 	input  logic        m_ack,
@@ -58,39 +63,35 @@ module sys_dma (
 	output logic  [3:0] irq7
 );
 	// ---- per-channel flops
-	logic [7:0] en, run, inprog, resume;
+	logic [7:0] en, run, inprog;
+	logic [7:0] rdy;  // the row holds all a run needs (also while the engine has the channel)
+	logic [7:0] um;   // an address in main RAM
 	logic [2:0] mode                        [8];
 
 	wire  [2:0] k = {cpu, ch};
 	logic [2:0] ek;  // the engine's channel
 
-	// ---- the work RAM
-	logic [2:0] work_wa;
-	logic [79:0] work_rd, work_wd;
-	logic       work_we;
-	// Work row, in eight 10-bit lanes: {2'b0, chunk[6:0], remaining[20:0], DAD[27:3], SAD[27:3]}.
-	// The enable copy writes lanes 0-4 only, so the channel's progress stays as last saved.
-	// The side table {DAD control, SAD control, DAD[2:0], SAD[2:0]} is an MLAB written with the row
-	// and read a clock after its address.
-	logic [9:0] side    [0:7]  /* synthesis ramstyle = "MLAB, no_rw_check" */;
-	logic [9:0] side_q;
-	logic [1:0] e_dctl, e_sctl;  // the loaded channel's controls
-
-	typedef enum logic [2:0] {
-		E_IDLE,
-		E_RCNT,
-		E_RSD,
-		E_SETUP,
+	typedef enum logic [1:0] {
+		E_OFF,
 		E_MRD,
-		E_MWR,
-		E_SAVE
+		E_MWR
 	} est_t;
-	(* syn_encoding = "compact" *) est_t est;
+	est_t est;
+	typedef enum logic [2:0] {
+		L_IDLE,
+		L_CNT,  // read CNT of the next channel to make ready
+		L_CW,   // it is there: count and flags into the row
+		L_ADR,  // read SAD/DAD, for the reload address modes
+		L_AW
+	} lst_t;
+	lst_t lst;
+	logic [2:0] lk;  // the loader's channel
 
 	wire rise = cnt_we && be[3] && wdata[31] && !en[k];
 	assign en_q = en;
 
-	logic [3:0] due, pic;  // ARM9 channels: a start waits; the target is palette, OAM, VRAM or VRAMCNT
+	// ARM9 channels: a start waits; the target is palette, OAM, VRAM or VRAMCNT, or main RAM or WRAM
+	logic [3:0] due, pic, ram;
 	// a CPU's own: old_cnt is valid; the old CNT is being read; its channel
 	logic [ 1:0] old_v, old_q;
 	logic [ 1:0] old_ch[2];
@@ -100,125 +101,102 @@ module sys_dma (
 		for (int i = 0; i < 8; i++)
 		trg[i] = i >= 4 ? mode[i][1:0] != 2'd0 && trig7[mode[i][1:0]] :
 			mode[i] == 3'd7 ? gx_low : mode[i] != 3'd0 && trig9[mode[i]];
-	wire  fresh = run[k] && !resume[k] && (ek != k || est == E_IDLE || est == E_RCNT);
+	wire  fresh = run[k] && !rdy[k] && (lk != k || lst == L_IDLE || lst == L_CNT);
 	wire  hit = cnt_we && en[k] && !old_v[cpu] && !old_q[cpu] && ((!cpu && due[ch]) || trg[k] || fresh);
-	// CNT, when an {01,ch} read lands
-	wire  [31:0] cnt_rd = old_v[ek[2]] && ek[1:0] == old_ch[ek[2]] ? old_cnt[ek[2]] : reg_rd[31:0];
+	// CNT, when the loader's read lands
+	wire  [31:0] cnt_rd = old_v[lk[2]] && lk[1:0] == old_ch[lk[2]] ? old_cnt[lk[2]] : reg_rd[31:0];
 
-	// (read at ek always: nothing takes the data read in an enable write's clock)
-	logic [ 7:0] work_le;  // the write's lanes (0-3 always)
-	sys_ram #(
-		.AW(3),
-		.W (40)
-	) u_work0 (
+	// ---- the work RAM: {remaining[19:0], DAD control, DAD, SAD control, SAD}, in eight 10-bit lanes,
+	// and the table {32 bits, repeat, IRQ, remaining[20], chunk}
+	logic [79:0] work_rd, work_wd;
+	logic [ 7:0] work_le;
+	logic [ 2:0] work_wa, pick, rd_k;  // rd_k: the row at the output
+	logic        rd_v, rd_hi;  // it can run; it goes before the engine's channel
+	(* ramstyle = "MLAB, no_rw_check" *) logic [10:0] side[0:7];
+	wire  [10:0] side_q = side[rd_k];
+	sys_ram_l10 u_work0 (
 		.clk,
-		.we   (work_we),
+		.we   (1'b1),
+		.be   (work_le[3:0]),
 		.waddr(work_wa),
 		.wdata(work_wd[39:0]),
-		.raddr(ek),
+		.raddr(pick),
 		.rdata(work_rd[39:0])
 	);
 	sys_ram_l10 u_work1 (
 		.clk,
-		.we   (work_we),
+		.we   (1'b1),
 		.be   (work_le[7:4]),
 		.waddr(work_wa),
 		.wdata(work_wd[79:40]),
-		.raddr(ek),
+		.raddr(pick),
 		.rdata(work_rd[79:40])
 	);
 
-	// the enable write's SAD/DAD read was issued last clock
+	// The enable write's SAD/DAD read was issued last clock. nds_fabric still holds that request then, so k and
+	// wdata stand, and no m_ack comes.
 	logic       lr_v;
-	// The copy's row: k in the clock after the CNT write, where nds_fabric still holds the
-	// request's cpu and address.
-
-	wire  [2:0] lr_k = k;
-
 
 	// ---- engine
-	logic [31:0] e_cnt, e_src, e_dst, e_data;
+	logic [31:0] e_src, e_dst, e_data;
 	logic [20:0] e_rem;
 	logic [ 6:0] e_chunk;
-	logic        e_res;  // the loaded channel resumes a preempted run
-	logic [ 1:0] e_why;  // save reason: 0 preempt, 1 GX chunk end, 2 finished
+	logic [ 1:0] e_dctl, e_sctl;
+	logic e_s32, e_rep, e_irq;  // 32-bit units; repeat; IRQ at the end
 	logic        e_fv;  // e_data holds the run's fill word
-	// CNT and the work word land in E_RSD, SAD/DAD in E_SETUP
-	logic        rtag;
+	logic        e_first;
 
-	// priority pick: ARM9 0..3, then ARM7 0..3
-	logic [ 2:0] pick;
-	logic        any;
+	// ---- loader. The ARM7's first: when both CPUs' channels wait for one VBlank, a DS runs a unit of the
+	// ARM7's before the ARM9's, whichever has the priority.
+	wire  [7:0] need = run & ~rdy;
+	logic [2:0] lpick;
+	logic       l_rs, l_rd;  // SAD, DAD are reloaded
 	always_comb begin
-		pick = '0;
-		any  = 1'b0;
-		for (int i = 7; i >= 0; i--)
-		if (run[i]) begin
-			pick = 3'(i);
-			any  = 1'b1;
+		lpick = '0;
+		for (int i = 7; i >= 0; i--) if (need[3'(i)^3'd4]) lpick = 3'(i) ^ 3'd4;
+	end
+	wire l_go = reg_gnt && !rise && !hit;  // the register RAM's port is the loader's
+	assign reg_raddr = rise || hit ? {cpu, 1'b0, hit, ch} : {lk[2], 1'b0, lst == L_CNT, lk[1:0]};
+	wire [20:0] l_mask = !lk[2] ? 21'h1F_FFFF : lk[1:0] == 2'd3 ? 21'h00_FFFF : 21'h00_3FFF;
+	wire [20:0] l_rem = cnt_rd[20:0] & l_mask;
+
+	// ---- which channel is next. `first`: the ARM7's goes before the ARM9's, both in main RAM.
+	wire [7:0] cand = run & rdy & ~(est == E_OFF ? 8'd0 : 8'd1 << ek);
+	logic [1:0] p9, p7;
+	always_comb begin
+		p9 = '0;
+		p7 = '0;
+		for (int i = 3; i >= 0; i--) begin
+			if (cand[i]) p9 = 2'(i);
+			if (cand[4+i]) p7 = 2'(i);
 		end
 	end
-	// a channel ahead of ek is running
-	logic higher;
-	always_comb begin
-		higher = 1'b0;
-		for (int i = 0; i < 8; i++) if (run[i] && 3'(i) < ek) higher = 1'b1;
-	end
+	wire first = prio7 && um[{1'b0, p9}] && um[{1'b1, p7}];
+	assign pick = |cand[3:0] && !(|cand[7:4] && first) ? {1'b0, p9} : {1'b1, p7};
+	wire over = prio7 && um[pick] && um[ek];  // the same between the pick and the engine's channel
 
-	// register RAM reads: the enable edge's SAD/DAD read, then the engine
-	// (CNT with the work word, then SAD/DAD); nds_sys grants the port when
-	// the CPU is not reading it
-	wire eng_rgo = (est == E_RCNT || est == E_RSD) && reg_gnt && !rise && !hit;
-	assign reg_raddr = rise || hit ? {cpu, 1'b0, hit, ch} : {ek[2], est == E_RCNT ? 2'b01 : 2'b00, ek[1:0]};
-
-	// work RAM write port: the edge copy, then the engine's save
-	wire save_go = est == E_SAVE && !lr_v;
-	assign work_we = lr_v || save_go;
-	assign work_wa = lr_v ? lr_k : ek;
-
-	assign work_le = lr_v ? 8'h1F : 8'hFF;  // the copy: the addresses' lanes only
-
-	wire [9:0] side_wd;
-	always_ff @(posedge clk) begin
-		if (work_we) side[work_wa] <= side_wd;
-		side_q <= side[ek];
-	end
-	// the copy's {DAD, SAD} controls come from the CNT write's data, which nds_fabric still holds in
-	// the clock after io_req (lr_v)
-
-	wire [3:0] wctl = wdata[24:21];
-
-	assign side_wd = {
-		lr_v ? {wctl[1:0], wctl[3:2]} : {e_dctl, e_sctl},
-		lr_v ? {reg_rd[34:32], reg_rd[2:0]} : {e_dst[2:0], e_src[2:0]}
-	};
-	assign work_wd = {
-		2'b0, e_chunk, e_rem, lr_v ? {reg_rd[59:35], reg_rd[27:3]} : {e_dst[27:3], e_src[27:3]}
-	};
-
-
-	// setup values (from the CNT RAM as it is read)
 	wire e_cpu = ek[2];
-	wire [20:0] cmask = !e_cpu ? 21'h1F_FFFF : ek[1:0] == 2'd3 ? 21'h00_FFFF : 21'h00_3FFF;
 	// a count of 0 means cmask + 1 units: the remaining count is kept masked
 	// and the run ends when its masked decrement reaches 0, so 0 wraps there
-	wire [20:0] count = cnt_rd[20:0] & cmask;
-	// (an ARM7 channel's mode is {0, CNT 29:28})
+	wire [20:0] cmask = !e_cpu ? 21'h1F_FFFF : ek[1:0] == 2'd3 ? 21'h00_FFFF : 21'h00_3FFF;
 
 	wire gx = !e_cpu && mode[{1'b0, ek[1:0]}] == 3'd7;
 
-	wire s32 = e_cnt[26];  // the run's unit size
+	wire s32 = e_s32;  // the run's unit size
 	wire pr;  // this request is two 16-bit units
 	wire sz32 = s32 || pr;  // the request's size
-	// The unit as one request: ARM9 only, from main RAM, WRAM, I/O, palette, VRAM or OAM to I/O but
-	// the timers, palette, VRAM, OAM, or main RAM (not from main RAM).
+	// The unit as one request: from main RAM, WRAM, I/O, palette, VRAM or OAM to I/O but the timers,
+	// palette, VRAM, OAM, or main RAM (not from main RAM), nor I/O to I/O; the ARM7's from I/O to main RAM
+	// and from both to WRAM.
 	wire u_dst = e_dst[31:24] == 8'h05 || e_dst[31:24] == 8'h06 || e_dst[31:24] == 8'h07 ||
 		(e_dst[31:24] == 8'h04 && !(e_dst[23:12] == 12'd0 && e_dst[11:4] == 8'h10));
 	wire s_main = e_src[31:24] == 8'h02;
 	wire s_fill = e_sctl == 2'd2 && e_src[27:4] == 24'h40000E;
 	wire u_src = s_main || e_src[31:24] == 8'h03 || (e_src[31:24] == 8'h04 && !s_fill) ||
 		e_src[31:24] == 8'h05 || e_src[31:24] == 8'h06 || e_src[31:24] == 8'h07;
-	wire unit = !e_cpu && u_src && (u_dst || (e_dst[31:24] == 8'h02 && !s_main));
+	wire s_io = e_src[31:24] == 8'h04;
+	wire unit = e_cpu ? (s_io || s_main) && (e_dst[31:24] == 8'h03 || (s_io && e_dst[31:24] == 8'h02))
+		: u_src && ((u_dst && !(s_io && e_dst[31:24] == 8'h04)) || (e_dst[31:24] == 8'h02 && !s_main));
 	// (rem_1: the odd unit at the end of a paired run)
 	wire rem_1 = (e_rem & cmask) == 21'd1;
 	wire r_dst = (e_dst[31:24] == 8'h02 && !s_main) || e_dst[31:24] == 8'h05 || e_dst[31:24] == 8'h06 ||
@@ -270,6 +248,8 @@ module sys_dma (
 	wire        chk_last = e_chunk == 7'd1;
 
 	assign m_unit = est == E_MRD && unit;
+	assign m_new = e_first || (s_main && (e_sctl == 2'd1 || e_sctl == 2'd2)) ||
+		(e_dst[31:24] == 8'h02 && (e_dctl == 2'd1 || e_dctl == 2'd2));
 	assign m_dst  = e_dst;
 	assign m_pair = pr;
 
@@ -287,64 +267,55 @@ module sys_dma (
 	assign m_src    = e_src;
 	assign m_wdata  = s32 ? e_data : {e_data[15:0], e_data[15:0]};
 
-	// the finish IRQ: one pulse flag for the engine's channel ek. E_SAVE's
-	// finish goes to E_IDLE, which picks a new channel a clock later at the
-	// earliest, so ek still names the finished channel while the pulse is out
-	logic fin_v;
+	// ---- the end of a unit: go on, or change over
+	wire u_end = m_ack && (est == E_MWR || (est == E_MRD && unit));
+	wire stop = rem_last || (gx && chk_last);  // the run ends here, or its chunk
+	wire leave = u_end && (stop || (rd_v && rd_hi));
+	wire load = rd_v && (est == E_OFF || leave);
+
+	// the addresses behind this unit (after E_MWR the source has moved already)
+	wire [27:0] s_nx = est == E_MWR ? e_src[27:0] : {s_go ? sword : e_src[27:2], e_src[1] ^ (s_mv && !sz32), e_src[0]};
+	wire [27:0] d_nx = {d_go ? dword : e_dst[27:2], e_dst[1] ^ (d_mv && !sz32), e_dst[0]};
+
+	// the row's writers: the engine's save, else the enable write's copy, else the loader, which tries again
+	wire l_new = lst == L_CW && !lr_v && !inprog[lk];
+	assign work_wa = leave ? ek : lr_v ? k : lk;
+	assign work_le = leave ? 8'hFF : lr_v ? 8'h3F : {{2{l_new}}, {3{lst == L_AW && l_rd}}, {3{lst == L_AW && l_rs}}};
+	assign work_wd = leave ? {rem_dec[19:0], e_dctl, d_nx, e_sctl, s_nx} :
+		{l_rem[19:0], lr_v ? wdata[22:21] : 2'd3, reg_rd[59:32], lr_v ? wdata[24:23] : 2'd3, reg_rd[27:0]};
+	always_ff @(posedge clk)
+		if (leave || l_new)
+			side[leave?ek : lk] <= leave ? {e_s32, e_rep, e_irq, rem_dec[20], stop ? 7'd112 : chk_dec}
+				: {cnt_rd[26], cnt_rd[25], cnt_rd[30], l_rem[20], 7'd112};
+
+	logic [7:0] fin;  // the finish IRQs
 	always_ff @(posedge clk) begin
-		fin_v <= 1'b0;
+		fin   <= 8'd0;
+		rd_k  <= pick;
+		rd_v  <= |cand && !load && !(rise && pick == k);
+		rd_hi <= pick[2] == ek[2] ? pick[1:0] < ek[1:0] : pick[2] == over;
 		if (rst) begin
 			en     <= '0;
 			run    <= '0;
 			inprog <= '0;
-			resume <= '0;
+			rdy    <= '0;
 			due    <= '0;
 			old_v  <= '0;
 			old_q  <= '0;
 			for (int i = 0; i < 8; i++) begin
 				mode[i] <= '0;
 			end
-			est  <= E_IDLE;
+			est  <= E_OFF;
+			lst  <= L_IDLE;
 			lr_v <= 1'b0;
-			rtag <= 1'b0;
+			rd_v <= 1'b0;
 		end else begin
-			// engine reads land the cycle after they are issued: first CNT and the work word (which set the
-			// count), then SAD/DAD for the reload address modes
-			rtag <= eng_rgo;
-
-			case ({
-				rtag, est == E_SETUP
-			})  // (a state test, so est stays a state machine: one-hot)
-
-				2'b10: begin
-					e_cnt            <= cnt_rd;
-					{e_dctl, e_sctl} <= side_q[9:6];
-					e_src            <= {4'd0, work_rd[24:0], side_q[2:0]};
-					e_dst            <= {4'd0, work_rd[49:25], side_q[5:3]};
-					if (e_res) begin
-						e_rem   <= work_rd[70:50];
-						e_chunk <= work_rd[77:71];
-					end else begin
-						logic [20:0] r;
-						r = inprog[ek] ? work_rd[70:50] : count;
-						e_rem      <= r;
-						e_chunk    <= (gx && (r > 21'd112 || r == 21'd0)) ? 7'd112 : r[6:0];
-						inprog[ek] <= 1'b1;
-					end
-				end
-				2'b11: begin
-					if (!e_res && e_cnt[24:23] == 2'd3) e_src <= {4'd0, reg_rd[27:0]};
-					if (!e_res && e_cnt[22:21] == 2'd3) e_dst <= {4'd0, reg_rd[59:32]};
-				end
-				default: ;
-			endcase
-
 			lr_v <= rise;
 
 			// starts (a running channel ignores them); the engine's updates below override them in the clock
 			// it ends a run
 			for (int i = 0; i < 8; i++) begin
-				if (en[i] && trg[i] && (i >= 4 || mode[i] != 3'd2)) run[i] <= 1'b1;
+				if (en[i] && trg[i] && (i >= 4 || mode[i] != 3'd2 || ram[i[1:0]])) run[i] <= 1'b1;
 				if (i < 4 && mode[i] != 3'd0 && stop9[mode[i]]) en[i] <= 1'b0;
 			end
 			for (int i = 0; i < 4; i++) begin
@@ -353,10 +324,13 @@ module sys_dma (
 					// (not after a one-shot's end, when the start of the next line waited too)
 					if (en[i] || ((old_v[0] || old_q[0]) && old_ch[0] == 2'(i))) run[i] <= 1'b1;
 				end
-				if (en[i] && mode[i] == 3'd2 && trig9[2]) due[i] <= 1'b1;
+				if (en[i] && mode[i] == 3'd2 && trig9[2] && !ram[i]) due[i] <= 1'b1;
 			end
-			if (lr_v && !lr_k[2])
-				pic[lr_k[1:0]] <= reg_rd[59:56] == 4'd5 || reg_rd[59:57] == 3'd3 || reg_rd[59:36] == 24'h400024;
+			if (lr_v && !cpu) begin
+				pic[ch] <= reg_rd[59:56] == 4'd5 || reg_rd[59:57] == 3'd3 || reg_rd[59:36] == 24'h400024;
+				ram[ch] <= reg_rd[59:57] == 3'd1;
+			end
+			if (lr_v) um[k] <= reg_rd[59:56] == 4'd2 || reg_rd[27:24] == 4'd2;
 			for (int c = 0; c < 2; c++) begin
 				old_q[c] <= hit && cpu == 1'(c);
 				if (hit && cpu == 1'(c)) old_ch[c] <= ch;
@@ -367,81 +341,80 @@ module sys_dma (
 			end
 
 
-			unique case (est)
-				E_IDLE:
-				if (any && !lr_v && !rise) begin
-					ek    <= pick;
-					e_res <= resume[pick];
-					est   <= E_RCNT;
-				end
-				E_RCNT:  if (eng_rgo) est <= E_RSD;
-				E_RSD:   if (eng_rgo) est <= E_SETUP;
-				E_SETUP:
-				if (!rtag) begin
-					resume[ek] <= 1'b0;
-					e_fv       <= 1'b0;
-					est        <= E_MRD;
-				end
-				// a word's read (E_MRD), or a unit's end: its write (E_MWR), or with `unit` both (E_MRD)
-				E_MRD, E_MWR:
-				if (m_ack) begin
-					if (est == E_MRD) begin  // (a word's read, or a unit's)
-						e_src[31:28] <= 4'd0;  // (always 0)
-						if (s_go) e_src[27:2] <= sword;
-						if (s_mv && !sz32) e_src[1] <= !e_src[1];
-					end
-
-					if (est == E_MRD && !unit) begin
-
-						e_data <= m_rdata;
-						est    <= E_MWR;
-						e_fv   <= e_sctl == 2'd2 && e_src[27:4] == 24'h40000E;
-					end else begin
-						// (E_MRD with unit: the read and write are both done)
-						e_dst[31:28] <= 4'd0;
-						if (d_go) e_dst[27:2] <= dword;
-						if (d_mv && !sz32) e_dst[1] <= !e_dst[1];
-						e_rem   <= rem_dec;
-						e_chunk <= chk_dec;
-						if (rem_last) begin
-							e_why <= 2'd2;
-							est   <= E_SAVE;
-						end else if (gx && chk_last) begin
-							e_why <= 2'd1;
-							est   <= E_SAVE;
-						end else if (higher) begin
-							e_why <= 2'd0;
-							est   <= E_SAVE;
-						end else est <= est == E_MWR && e_fv ? E_MWR : E_MRD;
-					end
-				end
-				E_SAVE:
-				if (save_go) begin
-					case (e_why)
-						2'd0: resume[ek] <= 1'b1;
-						2'd1: run[ek] <= 1'b0;
-						default: begin
-							run[ek]    <= 1'b0;
-							inprog[ek] <= 1'b0;
-							if (!e_cnt[25]) en[ek] <= 1'b0;
-							fin_v <= e_cnt[30];
+			unique case (lst)
+				L_CNT: if (l_go) lst <= L_CW;
+				L_CW: begin
+					l_rs <= cnt_rd[24:23] == 2'd3;
+					l_rd <= cnt_rd[22:21] == 2'd3;
+					if (leave || lr_v) lst <= L_CNT;
+					else begin
+						inprog[lk] <= 1'b1;
+						if (cnt_rd[24:23] == 2'd3 || cnt_rd[22:21] == 2'd3) lst <= L_ADR;
+						else begin
+							rdy[lk] <= 1'b1;
+							lst     <= L_IDLE;
 						end
-					endcase
-					est <= E_IDLE;
+					end
 				end
-				default: est <= E_IDLE;
+				L_ADR: if (l_go) lst <= L_AW;
+				L_AW:
+				if (leave || lr_v) lst <= L_ADR;
+				else begin
+					rdy[lk] <= 1'b1;
+					lst     <= L_IDLE;
+				end
+				default: begin
+					lk <= lpick;
+					if (|need) lst <= L_CNT;
+				end
 			endcase
+
+			// a word's read (E_MRD), or a unit's end: its write (E_MWR), or with `unit` both (E_MRD)
+			if (m_ack && est == E_MRD) begin
+				if (s_go) e_src[27:2] <= sword;
+				if (s_mv && !sz32) e_src[1] <= !e_src[1];
+				if (!unit) begin
+					e_data <= m_rdata;
+					est    <= E_MWR;
+					e_fv   <= s_fill;
+				end
+			end
+			if (u_end) begin
+				if (d_go) e_dst[27:2] <= dword;
+				if (d_mv && !sz32) e_dst[1] <= !e_dst[1];
+				e_rem   <= rem_dec;
+				e_chunk <= chk_dec;
+				e_first <= 1'b0;
+				if (!(est == E_MWR && e_fv)) est <= E_MRD;
+			end
+			if (leave) begin
+				rdy[ek] <= !stop;
+				est     <= E_OFF;
+				if (stop) run[ek] <= 1'b0;
+				if (rem_last) begin
+					inprog[ek] <= 1'b0;
+					if (!e_rep) en[ek] <= 1'b0;
+					fin[ek] <= e_irq;
+				end
+			end
+			if (load) begin
+				ek                            <= rd_k;
+				est                           <= E_MRD;
+				{e_dctl, e_dst, e_sctl, e_src} <= {work_rd[59:58], 4'd0, work_rd[57:28], 4'd0, work_rd[27:0]};
+				e_rem                         <= {side_q[7], work_rd[79:60]};
+				{e_s32, e_rep, e_irq}         <= side_q[10:8];
+				e_chunk                       <= side_q[6:0];
+				e_first                       <= 1'b1;
+				e_fv                          <= 1'b0;
+			end
 
 			// CPU CNT writes
 			if (cnt_we && be[3]) en[k] <= wdata[31];
 			if (rise) begin
 				inprog[k] <= 1'b0;  // the count starts anew, also after a stop halfway
-				resume[k] <= 1'b0;
+				rdy[k]    <= 1'b0;
 				if (!cpu) due[ch] <= 1'b0;  // (only another DMA gets here with it set)
 				mode[k] <= cpu ? {1'b0, wdata[29:28]} : wdata[29:27];
-
-				if (k == ek) {e_sctl, e_dctl} <= wdata[24:21];  // the loaded channel enabled again in its run
-
 			end
 			if (rise && (cpu ? wdata[29:28] == 2'd0 : wdata[29:27] == 3'd0)) run[k] <= 1'b1;
 		end
@@ -449,9 +422,6 @@ module sys_dma (
 
 	assign busy = {|run[7:4], |run[3:0]} | old_v | old_q;
 
-	wire [7:0] fin_irq = {8{fin_v}} & (8'd1 << ek);
-
-	assign irq9 = fin_irq[3:0];
-
-	assign irq7 = fin_irq[7:4];
+	assign irq9 = fin[3:0];
+	assign irq7 = fin[7:4];
 endmodule

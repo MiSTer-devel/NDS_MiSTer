@@ -52,6 +52,7 @@ module cpu_domain (
 	output logic [ 3:0] f7_be,
 	output logic [31:0] f7_wdata,
 	output logic        f7_lock,
+	output logic        f7_more,
 	output logic        f7_n8,
 	input  logic        f7_rvalid,
 	input  logic        f7_ack,
@@ -73,6 +74,8 @@ module cpu_domain (
 	logic [31:0] a7_i_addr, a7_i_rdata, a7_d_addr, a7_d_wdata, a7_d_rdata;
 	logic        a7_i_hs;  // halfword select; the port picks a7_i_rhw by it
 	logic [15:0] a7_i_rhw;
+	logic [ 1:0] a7_i_kind;
+	logic        a7_i_half, a7_i_wait, a7_lost;
 	logic [ 3:0] a7_d_be;
 	logic        a7_d_lock, a7_d_next, a7_d_more;
 	logic [ 4:0] a7_d_cnt;
@@ -112,6 +115,10 @@ module cpu_domain (
 		.a7_i_ok,
 		.a7_i_hs,
 		.a7_i_rhw,
+		.a7_i_kind,
+		.a7_i_half,
+		.a7_i_wait,
+		.a7_lost,
 		.a7_d_req,
 		.a7_d_we,
 		.a7_d_be,
@@ -138,6 +145,10 @@ module cpu_domain (
 		.i_ok    (a7_i_ok),
 		.i_hs    (a7_i_hs),
 		.i_rhw   (a7_i_rhw),
+		.i_kind  (a7_i_kind),
+		.i_half  (a7_i_half),
+		.i_wait  (a7_i_wait),
+		.i_lost  (a7_lost),
 		.d_req   (a7_d_req),
 		.d_we    (a7_d_we),
 		.d_be    (a7_d_be),
@@ -168,6 +179,7 @@ module cpu_domain (
 		.f_be    (c_f7_be),
 		.f_wdata (c_f7_wdata),
 		.f_lock  (f7_lock),
+		.f_more  (f7_more),
 		.f_n8    (f7_n8),
 		.f_rvalid(f7_rvalid),
 		.f_ack   (c_f7_ack),

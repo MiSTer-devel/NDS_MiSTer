@@ -10,8 +10,10 @@
 // or a SWP's loaded word.
 //
 // Ports: a request is answered (data, ok) at the next clock edge, and ok = 0
-// asks for it again. An accepted store of 0x80 to HALTCNT (0x04000301) halts
-// the core until wake or fiq.
+// asks for it again. i_kind says how a fetch follows the one before. While the
+// port holds i_wait, a longer instruction's other cycles wait for the fetch: code
+// and data share the DS's one bus. An accepted store of 0x80 to HALTCNT
+// (0x04000301) halts the core until wake or fiq.
 module arm7_ds import arm_pkg::*;  (
 	input  logic        clk,
 	input  logic        rst,
@@ -25,6 +27,10 @@ module arm7_ds import arm_pkg::*;  (
 	input  logic        i_ok,
 	output logic        i_hs,  // halfword select (pc_f[1]) for i_rhw
   input  logic [15:0] i_rhw,  // i_hs ? i_rdata[31:16] : i_rdata[15:0], selected in the port
+	output logic  [1:0] i_kind,  // FK_*
+	output logic        i_half,  // Thumb: the fetch is a halfword
+	input  logic        i_wait,  // this fetch is not answered yet, and nothing else may start before
+	output logic        lost,  // the cycle before only waited for an answer
   output logic d_req,
 	output logic        d_we,
 	output logic  [3:0] d_be,
@@ -425,6 +431,12 @@ module arm7_ds import arm_pkg::*;  (
   // rst: the port may leave reset before its boot ROM is loaded
   assign i_req  = ph == 1'b0 && run && !halted && !x && !rst;
   assign i_addr = {pc_f[31:2], 2'b00};
+  assign i_half = tbit;
+  // A fetch asked for the first time follows the last one directly (S cycle), or a branch, data or an internal
+  // cycle came between (N cycle). MSR's two repeated fetches (FK_AGAIN) are ours, not the chip's.
+  logic        f_new, f_brk, f_again;
+  logic        f_gap;  // E has gone on without a new fetch
+  assign i_kind = !f_new ? FK_REPEAT : f_again ? FK_AGAIN : f_brk ? FK_FIRST : FK_NEXT;
   // run low (a DMA holds the ARM7) stops the core between cycles: a cycle begun
   // in ph 0 finishes in ph 1, and no data access starts while run is low.
   // Otherwise an access asked in ph 0 as run fell would be asked again every
@@ -457,7 +469,9 @@ module arm7_ds import arm_pkg::*;  (
   wire        e_ldpc  = e_mem && is_load && rd == 4'hF;  // LDR into r15: one more cycle before the refill
   wire        e_busy  = e_v && (es == ES_0 ? e_ok && e_long : es == ES_LAST ? e_ldpc : es != ES_REFILL);
   wire        adv     = pe && !x && !e_busy && i_ok;  // E's last cycle ends and the pipeline moves
-  wire        step    = pe && !x && e_busy;  // or one of E's earlier cycles does
+  wire        e_hold  = es == ES_0 && i_wait;
+  wire        step    = pe && !x && e_busy && !e_hold;  // or one of E's earlier cycles does
+  always_ff @(posedge clk) lost <= !rst && pe && !x && (e_hold && e_busy || !e_busy && !i_ok || e_v && e_ldst && !d_ok);
 
   wire        dp_pc   = e_end && k == K_DP && rd == 4'hF && alu_wr;  // MOV pc, ADD pc, ...: a branch
   // MOVS pc, ... and "TSTP": CPSR <= SPSR
@@ -529,7 +543,7 @@ module arm7_ds import arm_pkg::*;  (
 		K_MRS, K_TBL, K_SWI, K_UND: rf_we = i_ok;
 		K_B:   rf_we = ins[24] && i_ok;
 		// a load's base first; a store's r15
-		K_SDT, K_HW, K_BLK: rf_we = !is_load || (ins[21] && (!e_blk || !blist[rn])) || (!e_blk && !ins[24]);
+		K_SDT, K_HW, K_BLK: rf_we = !e_hold && (!is_load || (ins[21] && (!e_blk || !blist[rn])) || (!e_blk && !ins[24]));
 		default: ;
 	  endcase
 	  ES_MEM: if (d_ok) begin
@@ -687,6 +701,22 @@ module arm7_ds import arm_pkg::*;  (
   wire [3:0] pc_vlo = x ? (x_f ? 4'hE : 4'hC) : (k == K_SWI) ? 4'h4 : 4'h2;
   always_ff @(posedge clk)
 	if (pc_en) pc_f <= rst ? reset_pc[31:1] : pc_vec ? {16'h0, 11'h0, pc_vlo} : pc_tgt ? tgt[31:1] : pas;
+
+  wire       f_seq = adv && !exc && !brt;
+  logic      f_msr;  // the first of MSR's two repeated fetches is under way
+  always_ff @(posedge clk)
+	if (rst) begin
+	  f_new <= 1'b1; f_brk <= 1'b1; f_again <= 1'b0; f_gap <= 1'b0; f_msr <= 1'b0;
+	end else if (pc_en && !(step && es == ES_LAST && ld_pc_w)) begin  // (a load into r15 sets the same target twice)
+	  f_new   <= 1'b1;
+	  f_brk   <= !f_seq || f_gap;
+	  f_again <= f_seq && (msr || f_msr);
+	  f_msr   <= f_seq && msr;
+	  f_gap   <= 1'b0;
+	end else begin
+	  if (i_req) f_new <= 1'b0;
+	  if (step) f_gap <= 1'b1;
+	end
 
   // addr: in E's first cycle a (post-indexed, SWP, increasing block) or sum;
   // in ES_BLK0 and at each answered block step, the next word from the fetch adder

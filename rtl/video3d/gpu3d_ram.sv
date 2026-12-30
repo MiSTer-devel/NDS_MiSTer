@@ -14,10 +14,12 @@ module mlab_waddr #(
 		for (i = 0; i < AW; i++) begin : g_bit
 `ifdef ALTERA_RESERVED_QIS
 			if (ON) begin : g_on
+				(* keep *) wire k;  // or synthesis takes the cell for redundant
 				lcell u_l (
 					.in (a[i]),
-					.out(q[i])
+					.out(k)
 				);
+				assign q[i] = k;
 			end else begin : g_off
 				assign q[i] = a[i];
 			end
@@ -514,7 +516,8 @@ endmodule
 // hh = dh * gh, ll = dl * gl, x = dh * gl + dl * gh.
 module gpu3d_mul32 (
 	input  logic  clk,
-	en,
+	en,  // d is taken
+	eg,  // g is taken
 	input  logic [31:0] d,
 	g,
 	output logic [31:0] hh,
@@ -546,13 +549,13 @@ module gpu3d_mul32 (
 		.signed_mbx      ("true"),
 		.signed_mby      ("true"),
 		.ax_clock        ("0"),
-		.ay_scan_in_clock("0"),
+		.ay_scan_in_clock("2"),
 		.bx_clock        ("0"),
-		.by_clock        ("0"),
+		.by_clock        ("2"),
 		.output_clock    ("1")
 	) u_o (
 		.clk    ({3{clk}}),
-		.ena    ({2'b11, en}),
+		.ena    ({eg, 1'b1, en}),
 		.aclr   (2'b00),
 		.ax     (dh),
 		.ay     (gh),
@@ -573,16 +576,16 @@ module gpu3d_mul32 (
 		.signed_mbx      ("true"),
 		.signed_mby      ("true"),
 		.ax_clock        ("0"),
-		.ay_scan_in_clock("0"),
+		.ay_scan_in_clock("2"),
 		.bx_clock        ("0"),
-		.by_clock        ("0"),
+		.by_clock        ("2"),
 		.output_clock    ("1"),
 		.accumulate_clock("none"),
 		.negate_clock    ("none"),
 		.load_const_clock("none")
 	) u_x (
 		.clk       ({3{clk}}),
-		.ena       ({2'b11, en}),
+		.ena       ({eg, 1'b1, en}),
 		.aclr      (2'b00),
 		.ax        (dh),
 		.ay        (gl),
@@ -600,10 +603,8 @@ module gpu3d_mul32 (
 	logic signed [31:0] d_r;
 	logic        [31:0] g_r;
 	always_ff @(posedge clk) begin
-		if (en) begin
-			d_r <= d;
-			g_r <= g;
-		end
+		if (en) d_r <= d;
+		if (eg) g_r <= g;
 		hh <= 32'($signed(d_r[31:16]) * $signed({1'b0, g_r[31:16]}));
 		ll <= d_r[15:0] * g_r[15:0];
 		x <= 34'($signed(

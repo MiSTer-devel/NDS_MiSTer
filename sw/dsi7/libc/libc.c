@@ -1,14 +1,7 @@
-// The few C library functions the compiler and FatFs ask for
+// The few C library functions the compiler and FatFs ask for. memcpy is in start.s
 #include <string.h>
 typedef unsigned int u32;
 
-void *memcpy(void *d, const void *s, size_t n)
-{
-	char *a = d; const char *b = s;
-	if (!(((u32)a | (u32)b) & 3)) for (; n >= 4; n -= 4, a += 4, b += 4) *(u32 *)a = *(const u32 *)b;
-	while (n--) *a++ = *b++;
-	return d;
-}
 void *memset(void *d, int c, size_t n)
 {
 	char *a = d;

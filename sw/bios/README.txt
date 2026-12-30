@@ -1,7 +1,7 @@
 (Taken from melonDS's freebios folder. Changed here: the instruction names bios.s needs for clang, and build.sh
 instead of the Makefile. The binaries equal melonDS's.
 For DSi games build.sh makes another form: a DSi's function numbers, which bios.s already had, function 1Eh, which
-was missing from its table, and SHA-1 in sha1.c, which is ours.)
+was missing from its table, and RSA and SHA-1 in rsa.c and sha1.c, which are ours.)
 
 Custom NDS ARM7/ARM9 BIOS replacement
 Copyright (c) 2013, Gilead Kutnick

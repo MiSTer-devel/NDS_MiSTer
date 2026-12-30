@@ -173,10 +173,10 @@ swi_handler:
 #endif
   swi_label(swi_custom_halt_post)                            // 1F
 #ifdef PLATFORM_TWL
-  swi_label(swi_invalid)                                     // 20
-  swi_label(swi_invalid)                                     // 21
-  swi_label(swi_invalid)                                     // 22
-  swi_label(swi_invalid)                                     // 23
+  swi_label(swi_rsa_init)                                    // 20
+  swi_label(swi_rsa_open)                                    // 21
+  swi_label(swi_rsa_data)                                    // 22
+  swi_label(swi_rsa_sha1)                                    // 23
   swi_label(swi_sha1_init)                                   // 24
   swi_label(swi_sha1_update)                                 // 25
   swi_label(swi_sha1_finish)                                 // 26
@@ -212,7 +212,7 @@ padding_a:
   .word 0x0
 
 #ifdef PLATFORM_TWL
-// The SHA-1 functions are in sha1.c. The stack may be on an odd word here, which they don't mind.
+// The RSA and SHA-1 functions are in rsa.c and sha1.c. The stack may be on an odd word here, which they don't mind.
 #ifdef TARGET_ARM9
   #define call_c(f) blx f
 #else
@@ -223,6 +223,10 @@ name: \
   call_c(f) ; \
   b swi_complete
 
+swi_c(swi_rsa_init, rsa_init)
+swi_c(swi_rsa_open, rsa_open)
+swi_c(swi_rsa_data, rsa_data)
+swi_c(swi_rsa_sha1, rsa_sha1)
 swi_c(swi_sha1_init, sha1_init)
 swi_c(swi_sha1_update, sha1_update)
 swi_c(swi_sha1_finish, sha1_finish)

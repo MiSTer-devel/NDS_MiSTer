@@ -53,7 +53,7 @@ module gpu3d_geom #(
 	logic [EAW-1:0] e_addr, dp;
 	logic        dg_exec, work;
 	logic [39:0] e_data;
-	logic oc_valid, oc_rej, oc_quad, flush_req, test_exec, box_out;
+	logic oc_valid, oc_rej, oc_quad, flush_req, test_exec, box_on, box_end;
 	logic [31:0] gxstat;
 	logic [23:0] zerodot;
 	logic        zdw;
@@ -92,7 +92,8 @@ module gpu3d_geom #(
 		.oc_rej,
 		.oc_quad,
 		.test_exec,
-		.box_out(box_out && tpend == 4'd1),
+		.box_on,
+		.box_end,
 		.dg_exec(dg_exec),
 		.work,
 		.e_avail,
@@ -159,7 +160,9 @@ module gpu3d_geom #(
 		.oc_rej,
 		.oc_quad,
 		.boxres,
-		.box_out,
+		.tick,
+		.box_on,
+		.box_end,
 		.test_done,
 		.ncp,
 		.ncv,

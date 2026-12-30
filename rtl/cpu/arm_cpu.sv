@@ -39,6 +39,10 @@ module arm_cpu
 	input  logic        a7_i_ok,
 	output logic        a7_i_hs,   // halfword select of the fetch (PC bit 1)
 	input  logic [15:0] a7_i_rhw,  // the fetched halfword picked by a7_i_hs
+	output logic [ 1:0] a7_i_kind,  // FK_*
+	output logic        a7_i_half,
+	input  logic        a7_i_wait,
+	output logic        a7_lost,
 	output logic        a7_d_req,
 	output logic        a7_d_we,
 	output logic [ 3:0] a7_d_be,
@@ -210,6 +214,10 @@ module arm_cpu
 		.i_ok   (a7_i_ok),
 		.i_hs   (a7_i_hs),
 		.i_rhw  (a7_i_rhw),
+		.i_kind (a7_i_kind),
+		.i_half (a7_i_half),
+		.i_wait (a7_i_wait),
+		.lost   (a7_lost),
 		.d_req  (a7_d_req),
 		.d_we   (a7_d_we),
 		.d_be   (a7_d_be),

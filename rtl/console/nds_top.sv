@@ -207,7 +207,7 @@ module nds_top #(
 	output logic        disp_swap,   // 1: engine A is the upper screen (POWCNT1 bit 15, see below)
 	// Audio, signed 16 bit, one pair about every 2,048 clocks (32.73 kHz)
 	output logic        aud_valid,  // one clock: aud_l and aud_r are both new
-	output logic        aud_pre,    // the clock before aud_l, then aud_r, change
+	output logic        aud_step,   // every 2,048 clocks: the sound engine starts on the next pair
 	output logic [15:0] aud_l,
 	output logic [15:0] aud_r,
 	input  logic        rs_pend,    // switched off, a restart follows: start no save state
@@ -300,14 +300,15 @@ module nds_top #(
 	logic [3:0] b9_be;
 	logic       b9_gx;
 	logic [5:0] b9_cost;
-	logic b9_lock, f7_lock, lk9, lk7;
+	logic b9_lock, f7_lock, f7_more, lk9, lk7;
 	logic f7_n8, f7_rvalid;
 
 	// wake7: ARM7 HALTCNT, halted until IE & IF
 	logic irq9, irq7, wake7;
 	logic [1:0] dma_busy;
+	logic       dm_wr7;
 
-	logic       exmem_o7, exmem_g7;
+	logic       exmem_o7, exmem_g7, exmem_p7;
 	logic [4:0] exmem_tm;
 	logic       rcnt_irq;
 	logic       rtc_add, rtc_adding;
@@ -405,7 +406,7 @@ module nds_top #(
 		.cpu_rst (cpu_rst_q),
 		.cpu_rst9(cpu_rst9_q),
 		.cpu_rst7(cpu_rst7_q),
-		.run     ({!dma_busy[1] || lk7, !asleep}),
+		.run     ({!(dma_busy[1] || dm_wr7) || lk7, !asleep}),
 		.irq     ({irq7, irq9}),
 		.fiq     ({ss_trap, ss_trap}),
 		.wake7,
@@ -444,6 +445,7 @@ module nds_top #(
 		.f7_be,
 		.f7_wdata,
 		.f7_lock,
+		.f7_more,
 		.f7_n8,
 		.f7_rvalid,
 		.f7_ack,
@@ -457,7 +459,7 @@ module nds_top #(
 	logic [31:0] sn_addr, sn_wdata, sn_rdata;
 	logic        snd_ack;
 	logic [31:0] snd_rdata;
-	logic dm_req, dm_we, dm_cpu, dm_size32, dm_ack, dm_pair;
+	logic dm_req, dm_we, dm_cpu, dm_size32, dm_ack, dm_pair, dm_new;
 	logic [31:0] dm_addr, dm_wdata, dm_rdata, dm_dst, dm_src;
 	logic dm_unit;
 	logic dx_valid, dx_ready, dx_idle;  // DMA words posted to the geometry engine
@@ -585,6 +587,7 @@ module nds_top #(
 		.dm_addr,
 		.dm_src,
 		.dm_pair,
+		.dm_new,
 		.dm_unit,
 		.dm_ln,
 		.dm_dst,
@@ -593,6 +596,7 @@ module nds_top #(
 		.dx_idle,
 		.dm_wdata,
 		.dm_ack,
+		.dm_wr7,
 		.dm_rdata,
 		.a9_req   (b9_req && (!dma_busy[0] || lk9)),
 		.a9_we    (b9_we),
@@ -615,6 +619,7 @@ module nds_top #(
 		.a7_be    (f7_be),
 		.a7_wdata (f7_wdata),
 		.a7_lock  (f7_lock),
+		.a7_more  (f7_more && exmem_p7),
 		.a7_n8    (f7_n8),
 		.a7_rvalid(f7_rvalid),
 		.a7_lk    (lk7),
@@ -791,6 +796,7 @@ module nds_top #(
 		.powcnt2,
 		.exmem_o    (exmem_o7),
 		.exmem_g7,
+		.exmem_p7,
 		.exmem_tm,
 		.rcnt_irq,
 		.wramcnt,
@@ -1365,6 +1371,7 @@ module nds_top #(
 
 	logic step;
 	always_ff @(posedge clk) step <= !rst && sys_f1024;
+	assign aud_step = step;
 	// Registers: the request is held until the engine's one-clock ack; the fabric holds io_* meanwhile
 	logic        r_busy;
 	logic        reg_ack;
@@ -1421,7 +1428,7 @@ module nds_top #(
 		.mem_rvalid,
 		.mem_rdata(sn_rdata),
 		.out_valid(aud_valid),
-		.out_pre  (aud_pre),
+		.out_pre  (),
 		.out_l    (aud_l),
 		.out_r    (aud_r)
 	);
@@ -1510,6 +1517,7 @@ module nds_top #(
 		.hb_mem,
 		.dma_stop9 ({3'b000, dma_mmstop, dma_dstop, 2'b00}),
 		.dma_trig7 ({1'b0, cart_drq && exmem_o7, dma_vbl && !asleep}),
+		.prio7     (exmem_p7),
 		.m_req     (dm_req),
 		.m_we      (dm_we),
 		.m_cpu     (dm_cpu),
@@ -1517,6 +1525,7 @@ module nds_top #(
 		.m_addr    (dm_addr),
 		.m_src     (dm_src),
 		.m_pair    (dm_pair),
+		.m_new     (dm_new),
 		.m_unit    (dm_unit),
 		.m_ln      (dm_ln),
 		.m_dst     (dm_dst),

@@ -82,6 +82,7 @@ module nds_io (
 	output logic  [1:0] powcnt2,
 	output wire         exmem_o,      // EXMEMCNT bit 11: the ARM7 has the card slot
 	output logic        exmem_g7,     // EXMEMCNT bit 7: the ARM7 has the GBA slot
+	output logic        exmem_p7,     // EXMEMCNT bit 15: the ARM7 goes first in main RAM
 	output logic  [4:0] exmem_tm,     // EXMEMCNT bits 4:0 of the CPU that has the GBA slot: its times
 	output logic        rcnt_irq,     // RCNT lets the clock's interrupt through
 	output logic  [1:0] wramcnt,
@@ -252,6 +253,7 @@ module nds_io (
 			powcnt2    <= 2'd0;
 			exmem_o7   <= 1'b0;
 			exmem_g7   <= 1'b0;
+			exmem_p7   <= 1'b0;
 			exmem_l9   <= 7'd0;
 			exmem_l7   <= 7'd0;
 			rcnt_irq   <= 1'b0;
@@ -286,7 +288,7 @@ module nds_io (
 				if (!a9 && wa[11:0] == 12'h04D && io_be[1]) rcnt_irq <= io_wdata[15:14] == 2'b10 && io_wdata[8];
 				// 0x204 EXMEMCNT: bits 6:0 and the slots' bits here; the rest only reads back, for both CPUs
 				// from the ARM9's mirror
-				if (a9 && wa[11:0] == 12'h081 && io_be[1]) exmem_o7 <= io_wdata[11];
+				if (a9 && wa[11:0] == 12'h081 && io_be[1]) {exmem_p7, exmem_o7} <= {io_wdata[15], io_wdata[11]};
 				if (a9 && wa[11:0] == 12'h081 && io_be[0]) {exmem_g7, exmem_l9} <= io_wdata[7:0];
 				if (!a9 && wa[11:0] == 12'h081 && io_be[0]) exmem_l7 <= io_wdata[6:0];
 

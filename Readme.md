@@ -14,7 +14,7 @@ Any MiSTer with a 32 MB SDRAM module or larger. Put these into `games/NDS`:
 | `boot1.rom` | DS ARM7 BIOS, 16 KB (optional) |
 | `boot1.vhd` | Image for BIOS settings storage, 256 KB blank file (optional) |
 
-There is an open source BIOS integrated so no BIOS files are required unless you want the authentic experience.
+There is an open source BIOS integrated so no BIOS files are required unless you want the authentic experience. With BIOS files, *System → BIOS* still lets you choose the built-in one; it counts after a reset.
 
 Games should be decrypted ROMs.
 

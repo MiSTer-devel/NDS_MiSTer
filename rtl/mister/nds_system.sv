@@ -36,6 +36,7 @@ module nds_system #(
 	input  logic        set_center,   // the touch cursor goes back to the middle with the stick
 	input  logic [ 2:0] set_range,    // and how far it goes: 100, 125, 150, 175, 200 %
 	input  logic        set_menu,     // start with the DS's own menu
+	input  logic        set_open,     // the built-in BIOS, also with BIOS files
 	input  logic        set_lid,      // the lid is closed
 	// save states
 	input  logic        ss_save,      // one clock
@@ -126,7 +127,10 @@ module nds_system #(
 	logic        dl_q, game_dl;
 	wire         is_bios = ioctl_index[5:0] == 6'd0 && !ioctl_index[7];
 	logic        have_game;
-	logic [ 1:0] have_bios;
+	logic        bios_busy;
+	logic [ 1:0] have_bios;  // the DS's own, ARM7 and ARM9
+	logic [ 1:0] got_bios, use_bios;  // whole files; those the DS starts with
+	wire  [ 1:0] own_bios = have_bios & use_bios;
 	logic        new_game;  // its header has not been read yet
 	logic [ 9:0] nand_base;  // where a NAND card's save starts, else 0
 	logic        flash8;  // the card has a save chip of 8 MiB (Art Academy). It is kept like a NAND save of that size
@@ -149,7 +153,7 @@ module nds_system #(
 	logic        too_big;  // the used part has no room
 	wire  [31:0] dl_word = {ioctl_dout, bios_d[31:16]};
 	wire         ld_full = too_big || ld_n[28:20] == (gba_have ? ROOM_GBA[28:20] : ROOM[28:20]);
-	assign ioctl_wait = ld_req;
+	assign ioctl_wait = ld_req || bios_busy;
 	always_ff @(posedge clk) begin
 		dl_q    <= ioctl_download;
 		bios_wr <= 1'b0;
@@ -162,8 +166,11 @@ module nds_system #(
 			end
 		end
 		if (dl_q && !ioctl_download) begin
-			if (is_bios && ioctl_index[7:6] == 2'd0) have_bios[0] <= 1'b1;
 		end
+		if (bios_wr && (bios_7 ? &bios_a : &bios_a[11:2])) got_bios[bios_7] <= 1'b1;
+		else if (bios_wr && bios_a == 12'd0) {got_bios[bios_7], have_bios[bios_7]} <= 2'd0;
+		if (bios_wr && !bios_7 && &bios_a[11:2]) have_bios[0] <= 1'b1;
+		if (ds_rst) use_bios <= set_open ? 2'd0 : got_bios;
 		// (the first word of the DS's own key table: an open BIOS has none, and can't start the menu)
 		if (bios_wr && bios_7 && bios_a == 12'h00C && bios_d == 32'h5F20_D599) have_bios[1] <= 1'b1;
 		game_dl <= ioctl_download && ioctl_index[5:0] == 6'd1;
@@ -203,7 +210,7 @@ module nds_system #(
 		end else if (df_go) df_req <= 1'b1;
 		if (img_mounted[1]) {df_go, df_have, df_req} <= 3'd0;
 		if (rst) begin
-			have_bios                <= 2'd0;
+			{have_bios, got_bios}    <= 4'd0;
 			gba_have                 <= 1'b0;
 			ld_req                   <= 1'b0;
 			{df_go, df_have, df_req} <= 3'd0;
@@ -286,7 +293,7 @@ module nds_system #(
 	logic        cr_ack, cr_rvalid;
 	logic [31:0] cr_rdata;
 	logic        menu_q, moved;
-	wire         use_menu = set_menu && fw_menu && &have_bios;
+	wire         use_menu = set_menu && fw_menu && &own_bios;
 	wire         df_start = bs == B_WAIT && have[3] && !use_menu && !have[2] && !im_loading && !df_go && !df_have;
 	always_ff @(posedge clk) begin
 		if (game_dl) new_game <= 1'b1;
@@ -364,9 +371,9 @@ module nds_system #(
 		notice <= st_note > 3'd1 ? {1'b0, st_note} + 4'd1 : 4'd0;
 		big_q  <= too_big;
 		if (too_big && !big_q) notice <= 4'd6;
-		else if (ask && &ask_n && set_menu) notice <= have_bios != 2'b11 ? 4'd1 : !fw_menu ? 4'd2 : 4'd0;
+		else if (ask && &ask_n && set_menu) notice <= own_bios != 2'b11 ? 4'd1 : !fw_menu ? 4'd2 : 4'd0;
 		if (gba_start && !ds_rst) notice <= 4'd7;
-		if (no_key && !have_bios[1]) notice <= 4'd8;
+		if (no_key && !own_bios[1]) notice <= 4'd8;
 		ask_n <= ask_n + 1'd1;
 		if (&ask_n) ask <= 1'b0;
 		if (rst || (set_menu && !menu_q)) ask <= 1'b1;
@@ -528,11 +535,17 @@ module nds_system #(
 	logic [ 3:0] fs_be;
 	logic [31:0] fs_wdata, fs_rdata;
 	wire  [23:2] fs_at = {3'(fs_addr[22:21]) + 3'd1, fs_addr[20:2]};  // 8 MiB from 0x3D200000, where nds_images keeps them
-	logic        aud_valid;
+	logic        aud_step;
 	logic [15:0] ds_l, ds_r;
-	always_ff @(posedge clk)
-		if (ds_rst) {aud_l, aud_r} <= '0;
-		else if (aud_valid) {aud_l, aud_r} <= {ds_l, ds_r};
+	nds_audio u_audio (
+		.clk,
+		.rst  (ds_rst),
+		.step (aud_step),
+		.in_l (ds_l),
+		.in_r (ds_r),
+		.out_l(aud_l),
+		.out_r(aud_r)
+	);
 
 	logic [2:0] sv_kind;
 	always_comb
@@ -709,7 +722,7 @@ module nds_system #(
 		.vcount     (),
 		.powcnt1    (),
 		.disp_swap,
-		.aud_valid,
+		.aud_valid  (),
 		.wl_req,
 		.wl_we,
 		.wl_addr,
@@ -717,7 +730,7 @@ module nds_system #(
 		.wl_wdata,
 		.wl_ack,
 		.wl_rdata,
-		.aud_pre    (),
+		.aud_step,
 		.aud_l      (ds_l),
 		.aud_r      (ds_r),
 		.rs_pend    (1'b0),
@@ -865,9 +878,13 @@ module nds_system #(
 		.hi_wdata,
 		.hi_ack  (sd_im_ack && hi_sel),
 		.hi_rdata(sd_im_rdata),
-		.ld_we   (bios_wr && ds_rst),
-		.ld_addr (bios_7 ? {3'b110, bios_a} : {5'b11100, bios_a[11:2]}),
-		.ld_data (bios_7 && bios_a == 12'd7 ? 32'hEA00_37F7 : bios_d)
+		.ld_we   (bios_wr),
+		.ld_7    (bios_7),
+		.ld_addr (bios_a),
+		.ld_data (bios_7 && bios_a == 12'd7 ? 32'hEA00_37F7 : bios_d),
+		.ld_busy (bios_busy),
+		.use_7   (use_bios[1]),
+		.use_9   (use_bios[0])
 	);
 
 	nds_ddr3 u_ddr3 (

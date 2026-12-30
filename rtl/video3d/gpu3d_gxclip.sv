@@ -1,56 +1,35 @@
-
-// One write port and one read port with an enable (the word stays while re is low); one M10K up to 256 x 40.
-module gpu3d_gxcl_ram #(
-	parameter int W  = 36,
-	parameter int AW = 6
-) (
-	input  logic          clk,
-	input  logic          we,
-	input  logic [AW-1:0] wa,
-	input  logic [ W-1:0] d,
-	input  logic          re,
-	input  logic [AW-1:0] ra,
-	output logic [ W-1:0] q
-);
-	(* ramstyle = "M10K, no_rw_check" *) logic [W-1:0] mem[0:(1<<AW)-1];
-	always_ff @(posedge clk) begin
-		if (we) mem[wa] <= d;
-		if (re) q <= mem[ra];
-	end
-endmodule
-
 // The geometry engine's clip unit: clips the polygon in the finish unit's list (its first four groups, l_ln
-// entries, the first l_cs reused from the strip) against z, y and x, each as two halves: comp > w, then
-// comp < -w. The microcode waits at jc CLW while it runs, so it has the register file's ports, the multiplier
-// and the divider to itself. At the end it writes the new list, its length and the next free group.
-// box: BOX_TEST's polygon (new groups from 16, not 8). none: nothing is left. ovf: out of groups.
+// entries, the first l_cs reused from the strip) against Z, then Y, then X. The microcode waits at jc CLW while
+// it runs, so it has the register file's ports, the multiplier and the divider to itself. At the end it writes
+// the new list, its length and the next free group.
+// box: a face of a BOX_TEST (new groups from 16, not 8). none: nothing is left. ovf: out of groups.
 //
-// WALK reads Position[3] and Position[comp] of each entry: e = w - (+-comp), negative outside. BUILD keeps
-// the inside entries; an outside one gives a new vertex on its edge to each inside neighbour. With the way
-// from out to in as x = -e(out) / (e(in) - e(out)), each of its words is out + (in - out) * x, rounded:
-//   X up, Y down (right and down on the screen)
-//   Z and W to the nearest, a tie toward the later vertex in the polygon's order
-//   texture coordinates and colours up. A colour is a 9-bit number: green and blue end in four ones, red in
-//   the light's fraction for toon and highlight (POLYGON_ATTR mode 2), else in 0.
-// Position[comp] is set to +-Position[3]. A polygon that crosses the far plane leaves nothing unless
-// POLYGON_ATTR bit 12 is set. A reused vertex's Position[3] counts 24 bits, so the reused pair is not copied.
+// It works on sums. A group keeps, beside its other words,
+//   C, D, E  S0 = X + W, S1 = W - Y, S2 = Z + W     A  w = 2W, so W in half units     B  w - S of the axis at work
+// S and w - S are the distances to an axis' two planes, negative outside. A polygon goes through
+//   LOAD   the sums of each vertex
+//   WALK   for an axis with something outside: w - S of each vertex, and which of the two are negative
+//   BUILD  round the list, edge by edge: a vertex inside both planes stays; an edge gives a new one for each plane
+//          it crosses, from its own ends: where it comes in, then where it leaves, the upper plane before the lower
+//   FINAL  for the finish unit, which takes S0 and S2 as they come: a new vertex' Y + W in word 1 and W, its half
+//          in bit 29, in word 3; and the list
+// A polygon that crosses the far plane leaves nothing unless POLYGON_ATTR bit 12 is set.
 //
-// x is cut to 31 fraction bits, gl, and gh = gl + 1. Each word takes the one that keeps an exact tie or whole
-// number on the right side. Where the polygon leaves the screen a tie goes to out: there gl must lie below x,
-// not on it, so 1 is taken off the dividend. A value closer than |in - out| / 2^31 to a tie can come out one
-// off; that is about one word in 100,000.
+// A new vertex on the edge from a to b, with distances ea and eb: G = floor(2^24 * |eb| / |ea - eb|), and each word
+// is b + (a - b) * G / 2^24, rounded up. Its S of the axis is w or 0.
+// A colour is a 9-bit number: green and blue end in four ones; red has a fraction, that of the light for toon and
+// highlight (POLYGON_ATTR mode 2), else 0 in a vertex as it was sent.
 //
-// u is the one adder (e, a word's base, and -e(out) for the divider); u_m keeps e by vertex group and the
-// bases, by word, three clocks behind the write.
+// All goes through one pipeline, base + (+-A +-B) * G, an operation every two clocks (ph):
+//   step 0  addresses        1  D = +-A +-B, multiplier      2  product, address of the base     3  sum -> cwd
+// In LOAD, WALK and FINAL G is 1 (1/2 for W in FINAL) and the base 0. t0-t3 name the word written, v1-v3 are the
+// valid bits of steps 1 to 3.
 module gpu3d_gxclip1 #(
 	parameter logic [10:0] A_LA    = 11'd369,
 	parameter logic [10:0] A_LN    = 11'd230,
 	parameter logic [10:0] A_POOL  = 11'd233,
 	parameter logic [10:0] A_OCM   = 11'd231,
-	parameter logic [10:0] A_CATTR = 11'd211,
-	parameter int          G_P     = 0,
-	parameter int          G_C     = 4,
-	parameter int          G_T     = 8
+	parameter logic [10:0] A_CATTR = 11'd211
 ) (
 	input  logic  clk,
 	rst,
@@ -63,6 +42,12 @@ module gpu3d_gxclip1 #(
 	input  logic        run,
 	box,
 	can,
+	input  logic        tick,     // one clk: ends a DS cycle
+	input  logic        bx_on,    // the timing model waits at a BOX_TEST
+	input  logic [ 5:0] bx_and,   // planes that all corners of the face are beyond
+	input  logic        bx_none,  // one clk: no face to cut, and nothing in view
+	output logic        bx_end,   // the model's BOX_TEST is over
+	output logic        bx_vis,   // a face so far left something
 	output logic  fin,
 	none,
 	ovf,
@@ -75,69 +60,71 @@ module gpu3d_gxclip1 #(
 	cw_n,
 	output logic [10:0] cwa,
 	output logic [31:0] cwd,
-	output logic        mo,
+	output logic        mo,    // the multiplier takes mao
+	mg,  // ... and mbo
 	output logic [31:0] mao,
 	mbo,
-	input  logic [63:0] acc,
-	output logic        dr,
+	input  logic [55:0] acc,
+	output logic        dr,    // the divider: reserve, take the quotient, load the divisor, then the dividend
 	dt,
+	dd,
 	ds,
-	output logic        dl,    // with ds: the dividend's low 31 bits are ones, not zeros
-	output logic [63:0] dnum,
-	output logic [31:0] dden,
+	output logic [31:0] dx,
 	input  logic        dbusy,
-	input  logic [31:0] dq
+	input  logic [24:0] dq
 );
-	typedef enum logic [2:0] {
+	// word codes
+	localparam logic [3:0] WW = 4'hA, WT = 4'hB;
+	function automatic logic [3:0] ws(input logic [1:0] k);  // the sum of coordinate k; 3: w
+		ws = k == 2'd3 ? WW : {2'b11, k};
+	endfunction
+
+	typedef enum logic [3:0] {
 		IDLE,
-		PLANE,
+		LOAD,
 		WALK,
-		PRIME,
+		PREP,
 		BUILD,
-		DRAIN,
+		CUT,
+		AXIS,
+		FINAL,
 		TAIL,
-		DONE
+		DONE,
+		START
 	} st_t;
-	st_t        st;
-	logic [5:0] ocm;
+	st_t st, nst;  // START reads the list's first entry, then comes nst
+
+	logic [5:0] oc;  // planes with something outside: x > w, y > w, z > w, x < -w, y < -w, z < -w
+	wire  [2:0] ocm = oc[5:3] | oc[2:0];  // the axes with something outside
 	logic fara, toon;
 	always_ff @(posedge clk)
 		if (we) begin
-			if (wa == A_OCM) ocm <= wd[5:0];
+			if (wa == A_OCM) oc <= wd[5:0];
 			if (wa == A_CATTR) begin
 				fara <= wd[12];
 				toon <= wd[5:4] == 2'd2;
 			end
 		end
 
-	// The half-planes still to do, in order z+, z-, y+, y-, x+, x-.
-	logic [5:0] hl;
-	wire  [5:0] hl_oh = hl & (~hl + 6'd1);
-	wire        last = (hl & ~hl_oh) == 6'd0;
-	wire        sg = |(hl_oh & 6'b010101);
-	wire  [1:0] comp = |hl_oh[1:0] ? 2'd2 : |hl_oh[3:2] ? 2'd1 : 2'd0;
-	wire        far = hl_oh[0] && !fara;
-	logic [1:0] pcomp;  // component and side of the last WALK: its new vertices still use them
-	logic       psg;
+	logic [2:0] ax;  // the axes still to do
+	wire  [1:0] comp = ax[2] ? 2'd2 : {1'b0, ax[1]};
+	wire  [2:0] ax_n = ax[2] ? {1'b0, ax[1:0]} : ax[1] ? {2'b00, ax[0]} : 3'd0;
+	logic ph, bx, cs2, fh;
 
-	// The vertex list: two banks of groups. A strip's reused pair stays entries 0 and 1, read from bank 0.
-	logic bank, cs2;
-	logic [3:0] n, m;  // the list's length; the new list's
+	// The vertex list: two banks of {outside: upper, lower distance; group}. A strip's reused pair stays entries
+	// 0 and 1 of bank 0.
+	logic bank;
+	logic [3:0] n, m, ix;  // the list's length; the new list's; the entry at work, in BUILD the edge's second
 	logic [2:0] ld;  // entries of the first list still to copy in
-	logic [4:0] pool;  // next new group
-	logic pfull;  // no group left: 31 is used again
 	logic lw, lwb;
 	logic [3:0] lwi;
-	logic [4:0] lwd, lg;
-	logic [1:0] pk;
-	logic [3:0] ix, ic;
-	wire [3:0] cs = {2'd0, cs2, 1'b0};
-	wire [3:0] nm1 = n - 4'd1;
-	wire       pk0 = st == PRIME && pk == 2'd0;
-	wire [3:0] lr = pk0 ? (cs2 ? 4'd1 : ix) : ix == nm1 ? 4'd0 : ix + 4'd1;
-	wire       lrr = cs2 && lr < 4'd2;
+	logic [6:0] lwd, lg;
+	wire last = ix == n - 4'd1;
+	wire [3:0] nx = last ? 4'd0 : ix + 4'd1;
+	wire [3:0] lr = st == START ? 4'd0 : nx | {3'd0, st == WALK && last && cs2};
+	wire       lrr = cs2 && lr[3:1] == 3'd0;
 	gpu3d_lram #(
-		.W (5),
+		.W (7),
 		.AW(5)
 	) u_l (
 		.clk,
@@ -148,286 +135,319 @@ module gpu3d_gxclip1 #(
 		.rdata(lg)
 	);
 
-	// The window: previous, this and next entry as {reused, group}, and which are outside. Its first two
-	// places are also WALK's pipeline.
-	logic [5:0] gp, gc, gx;
-	logic op_, oc_;
-	logic [15:0] om;
-	logic w1v, w2v;
-	logic [32:0] u;
-	wire ox_ = om[ix];
-	logic sub;
-	wire sp = oc_ && !op_ && !sub,
-		sn = oc_ && !ox_;  // a new vertex towards the previous (first) or the next entry
-	wire mk = sp || sn;
-	wire keep = !oc_;
-	wire two = sp && sn;
+	// The two vertices whose words are read; in LOAD, WALK and FINAL the same one twice
+	logic [6:0] ga, gb;
+	logic       ru;  // it is one of the reused pair
+	wire cuta = ga[4] || ga[3] && !bx, cutb = gb[4] || gb[3] && !bx;  // made by a cut
+
+	logic [4:0] pool, g1, gd;  // next new group; the group written, two steps after g1's vertex was read
+	logic pfull;  // no group left: 31 is used again
 	wire [4:0] gn = pfull ? 5'd31 : pool;
 
-	// The new vertex being set up: read e(in), read e(out), subtract, ready. BUILD waits until its division
-	// starts.
-	logic [1:0] ps;
-	logic jd;
-	logic [31:0] pe;
-	logic rv, rs;
-	logic [5:0] ri;
-	logic [4:0] ro, rn;
-	logic       ion;
-	logic [3:0] ik;
-	logic [5:0] ii;
-	logic [4:0] io, in_, inw;
-	logic rl, il;  // the polygon leaves the screen here
-	logic [31:0] gl, gh;
-	logic i1v, i2v, i3v, i4v, i5v, i6v;
-	logic [ 3:0] i2k;
+	// BUILD's four places for a cut on an edge: ev[1] it leaves, ev[0] the lower plane. up: distance w - S
+	logic [1:0] ev;
+	wire up = ev[0] ^ (comp != 2'd1);
+	wire oa = up ? ga[6] : ga[5], ob = up ? gb[6] : gb[5];
+	logic cdn;  // the cut here is made
+	wire cut_go = oa != ob && ob == ev[1] && !cdn;
+	wire ev_e = ev == 2'd3 || ga[6:5] == gb[6:5];  // no more on this edge
+	wire keep = ev == 2'd0 && ga[6:5] == 2'd0 && !(cs2 && ix == 4'd2);
 
-	// A fraction of 1 or more reads the inside vertex on both ports: the difference is 0.
-	wire         wip = ion || i1v || i2v || i3v || i4v || i5v;
-
-	wire         job = st == BUILD && !far && mk && !jd;
-	wire         igo = rv && !rs && !dbusy && !ion;
-
-	wire         p0 = job && ps == 2'd0 && !wip && !igo;
-
-	wire         rgo = ps == 2'd3 && (rv ? igo : !dbusy);
-	wire         act = st == BUILD && (!mk || jd || rgo) && !(last && i6v);
-	wire         adv = act && !two;
-	wire         bend = adv && ix == 4'd0;
-	wire         sh = st == WALK || st == PRIME || adv;
-	wire  [ 5:0] jin = sp ? gp : gx;
-	logic [35:0] mq;
-	logic [ 1:0] bw;
-	wire  [31:0] eq = mq[31:0];
-	gpu3d_gxcl_ram u_m (
-		.clk,
-		.we(w2v || i2v),
-		.wa(w2v ? {1'b0, gc[4:0]} : {4'b1000, bw}),
-		.d ({i2k, u[31:0]}),
-		.re(p0 || ps == 2'd1 || i5v),
-		.ra(i5v ? {4'b1000, bw + 2'd1} : {1'b0, ps == 2'd1 ? gc[4:0] : jin[4:0]}),
-		.q (mq)
-	);
-
-	// The words of a new vertex, one a clock.
-	wire red = i2k == 4'(G_C), gb = i2k == 4'(G_C + 1) || i2k == 4'(G_C + 2);
-
-	wire [5:0] ib = gh[31] ? ii : {1'b0, io};
-
-	wire wa24 = w2v ? gc[5] : ii[5] && i2k == 4'(G_P + 3), wb24 = !w2v && ib[5] && i2k == 4'(G_P + 3);
-
-	// a colour's bits below its 9; the ones carry a sum with a remainder up
-	wire [11:0] c1 = {{4{gb}}, {8{red || gb}}}, c0 = {{4{!red || toon}}, 8'hFF};
-
-	wire [31:0] vi = {qa[31:24] & {8{!wa24}}, qa[23:12], qa[11:0] & c0 | c1};
-	wire [31:0] vo = {qb[31:24] & {8{!wb24}}, qb[23:12], qb[11:0] & c0 | c1};
-
-	// The adder: w -+ comp; 0 + a word's base; 0 - e(out), one less where the polygon leaves the screen.
-	wire ub = w2v || i2v, us = w2v && psg;
-	wire [32:0] ua = {vi[31], vi} & {33{w2v}};
-	wire [32:0] uo = ub ? {vo[31], vo} ^ {33{us}} : ~{eq[31], eq};
-
-	assign u    = ua + uo + 33'(ub ? us : !sp);
-
-	assign dr   = job;
-	assign dt   = igo;
-	assign ds   = rgo;
-	assign dl   = sp;
-	assign dnum = {u, 31'd0};
-	assign dden = pe;
-	function automatic logic [3:0] kw(input logic [3:0] s, input logic [1:0] c);
-		case (s)
-			4'd0:    kw = 4'(G_P + 3);
-			4'd1:    kw = 4'(G_P) + {2'd0, c};
-			4'd2:    kw = 4'(G_P) + {3'd0, c == 2'd0};
-			4'd3:    kw = 4'(G_P) + {2'd0, c == 2'd2 ? 2'd1 : 2'd2};
-			4'd4:    kw = 4'(G_C);
-			4'd5:    kw = 4'(G_C + 1);
-			4'd6:    kw = 4'(G_C + 2);
-			4'd7:    kw = 4'(G_T);
-			default: kw = 4'(G_T + 1);
+	// The operation of this step. CUT, by cnt: 1 the divisor, 2 the dividend, 7-15 the words; a box has no 11-15
+	logic [1:0] k;
+	logic [3:0] cnt;
+	wire  [3:0] cut_l = bx ? 4'd10 : 4'd15;
+	logic op, v1, v2, v3;
+	logic [3:0] ca, cb, t0, t1, t2, t3;  // words read, word written; the same one, two and three steps later
+	always_comb begin
+		op  = 1'b0;
+		ca = ws({k[0], 1'b1});
+		cb = WW;
+		t0  = {2'b00, k[0], 1'b1};
+		case (st)
+			LOAD: begin
+				op  = 1'b1;
+				ca = {2'b00, k};
+				cb = 4'd3;
+				t0  = ws(k);
+			end
+			WALK: begin
+				op  = !k[0];
+				ca = {2'b11, comp};
+				t0  = WT;
+			end
+			FINAL: op = cuta;
+			default: begin
+				op = cnt >= 4'd7;
+				case (cnt)
+					4'd7:    t0 = WW;
+					4'd8:    t0 = {2'b11, comp};
+					4'd9:    t0 = {3'b110, comp == 2'd0};
+					4'd10:   t0 = {2'b11, comp != 2'd2, comp == 2'd2};
+					4'd11:   t0 = 4'd4;
+					4'd12:   t0 = 4'd5;
+					4'd13:   t0 = 4'd6;
+					4'd14:   t0 = 4'd8;
+					4'd15:   t0 = 4'd9;
+					default: t0 = up ? WT : {2'b11, comp};
+				endcase
+				ca = t0;
+				cb = t0;
+			end
 		endcase
+	end
+
+	// D = +-A +-B. Parts of a word can count as 0: qa_on, qb_on for bits 31:24, 23:12, 11:8, 7:0. So a reused W
+	// loses its upper byte, red its fraction, and the ones at a colour's end, the same in A and B, don't matter.
+	logic ia, ib;
+	logic [3:0] qa_on, qb_on;
+	function automatic logic [32:0] opr(input logic [31:0] q, input logic [3:0] g, input logic i);
+		opr = {q[31] && g[3], q[31:24] & {8{g[3]}}, q[23:12] & {12{g[2]}}, q[11:8] & {4{g[1]}}, q[7:0] & {8{g[0]}}} ^
+			{33{i}};
 	endfunction
-	wire  [ 3:0] ka = kw(ik, pcomp);
+	wire  [32:0] u = opr(qa, qa_on, ia) + opr(qb, qb_on, ib) + 33'(ia || ib);
 	logic [31:0] d;
-	assign mo  = i3v;
+	wire col = t0[3:2] == 2'b01, red = col && t0[1:0] == 2'd0;
+	wire wm = st == CUT;
+
+	// The sum. b0, b1: the base counts, and its bits 11:8; s1, s0: ones in bits 11:8 and 7:0
+	logic new_v, fin_v;  // the operation is one of CUT, of FINAL
+	logic b0, b1, s1, s0;
+	wire [31:0] base = {qb[31:12] & {20{b0}}, qb[11:8] & {4{b1}} | {4{s1}}, qb[7:0] & {8{b0}} | {8{s0}}};
+	wire        nz = acc[23:0] != 24'd0;
+	wire own = new_v && t3 == {2'b11, comp};
+	logic       half;
+	logic [31:0] cwr;
+	assign cwd = {cwr[31:30], cwr[29] || half, cwr[28:0]};
+
+	assign rd  = st != IDLE;
+	assign mo  = ph && v1;
+	assign mg  = ph && (v1 && !new_v || cnt == 4'd8);
 	assign mao = d;
+	assign mbo = new_v ? {7'd0, dq} : {7'd0, t1 != 4'd3 || !fin_v, t1 == 4'd3 && fin_v, 23'd0};
+	assign dx  = d;
+	assign dr  = st == CUT && cnt == 4'd0;
+	assign dd  = ph && cnt == 4'd2;
+	assign ds  = ph && cnt == 4'd3;
+	assign dt  = ph && cnt == 4'd8;
 
-	// gh or gl: what is rounded up must not come out too large, nor too small what is rounded down. For the
-	// nearest, away from the vertex a tie goes to.
-	logic k_nr, k_hi;
-	assign mbo = k_hi ^ (d[31] && !k_nr) ? gh : gl;
-
-	// out + product / 2^31, rounded
-	wire         i6c = mq[35:32] == 4'(G_P) + {2'd0, pcomp};
-	wire  [31:0] ra_ = i6c ? cwd ^ {32{!psg}} : mq[31:0];
-	wire  [31:0] rb_ = i6c ? 32'd0 : acc[62:31];
-	wire         rc_ = i6c ? !psg : mq[35:33] == 3'b001 ? acc[30] :
-		mq[35:32] != 4'(G_P + 1) && acc[30:0] != 31'd0;
-	wire         idle_j = !rv && !ion;
-	logic        fh;
-	logic        tk;
 	assign none = n == 4'd0 || fh;
-	assign fin  = st == DONE && idle_j && !(i1v || i2v || i3v || i4v || i5v || i6v || cw);
+	wire quiet = !v1 && !v2;
+	assign fin = st == DONE && quiet && !v3 && !cw;
 
-	wire rgo_e = ps == 2'd3 && !dbusy && (!rv || !rs && !ion);
-
-	(* keep = 1 *)wire rgo_k = rgo_e;
-	wire rgo_c = rgo_k;
-
-	wire cwn_f = i6v || last && st == BUILD && (keep || jd || rgo_c) || st == TAIL;
-
-	assign cw_n = cwn_f;
+	// The time of a BOX_TEST. A DS cuts all six faces, whatever comes out: 13 cycles, and for a face
+	//   15  if nothing is cut and all is beyond a plane, or if the far plane cuts it and POLYGON_ATTR bit 12 is clear
+	//   38  inside; 4 more for the second face, 12 more for the fourth
+	//   22  else, and 3 for each corner that comes to an axis (z, y, x), 10 for each new one, 9 for each left
+	// owed: the cycles found so far, less those gone by since the model came to the test.
+	//
+	// Of a box only the number of corners counts. So a face is not cut if its outcodes tell the outcome, an axis with
+	// all beyond one plane ends it, and a new corner is computed only if a later axis looks at it.
+	wire  [2:0] ax_all = bx_and[5:3] | bx_and[2:0];
+	wire bx_in = oc == 6'd0;
+	wire bx_out = !bx_in && oc == bx_and || oc[2] && !bx_and[2] && !fara;
+	wire bx_gone = ocm[2] ? ax_all[2] : ocm[1] ? ax_all[1] : ax_all[0];  // the first axis leaves nothing
+	wire bx_stop = ax_n == 3'd0 || (ax_n[1] ? ax_all[1] : ax_all[0]);  // the axis at work is the last that matters
+	wire bx_look = ax[2] && ax[1] ? !ax_all[1] : ax[2:1] != 2'd0 && ax[0] && !ax_all[0];
+	wire bx_go = st == IDLE && run && can && box;
+	wire bx_put = st == BUILD && quiet && bx && (cut_go || keep);
+	logic [2:0] bx_f;  // faces done
+	logic bx_l1, bx_l2;  // the sums are there of the last even face, of all eight corners
+	logic bx_nd;
+	logic [6:0] bx_c;
+	logic signed [7:0] bx_add;
+	logic signed [10:0] owed;
+	always_comb begin
+		bx_c = 7'd0;
+		if (bx_none) bx_c = 7'd90;
+		else if (bx_go) begin
+			if (bx_in) bx_c = bx_f == 3'd1 ? 7'd42 : bx_f == 3'd3 ? 7'd50 : 7'd38;
+			else if (bx_out) bx_c = 7'd15;
+			else bx_c = ocm[2] ? 7'd34 : ocm[1] ? 7'd46 : 7'd58;
+		end else if (bx_put) begin
+			if (ax[2]) bx_c = ax[1] ? 7'd3 : ax[0] ? 7'd6 : 7'd15;
+			else if (ax[1]) bx_c = ax[0] ? 7'd3 : 7'd12;
+			else bx_c = 7'd9;
+			if (cut_go) bx_c = bx_c + 7'd10;
+		end
+	end
+	assign bx_end = bx_f == 3'd6 && owed[10];
 	always_ff @(posedge clk) begin
-		lw  <= 1'b0;
-		rd  <= ion && ik != 4'd1 || st == WALK;
-		ra  <= {2'b01, ion ? ii[4:0] : lg, ka};
-		rb  <= {1'b1, ion ? ib[4:0] : lg, 4'd0} | {6'd0, ion ? ka : 4'(G_P) + {2'd0, pcomp}};
-		w1v <= st == WALK;
-		w2v <= w1v;
-		if (w2v) om[ic] <= u[32];
-		i1v <= ion;
-		i2v <= i1v;
-		i3v <= i2v;
-		i4v <= i3v;
-		i5v <= i4v;
-		i6v <= i5v;
-		i2k <= ra[3:0];
-		d   <= vi - vo;
-		k_nr <= i2k[3:1] == 3'b001;  // Z and W
-		k_hi <= i2k[3:1] == 3'b001 ? !il : i2k == 4'(G_P + 1);
-		bw  <= bw + 2'd1;
-		if (sh) begin
-			gp  <= gc;
-			gc  <= gx;
-			gx  <= {lrr, lg};
-			ic  <= ix;
-			ix  <= lr;
-			op_ <= oc_;
-			oc_ <= ox_;
-		end
-
-		if (w2v && !cs2) oc_ <= u[32];
-
-		cw <= cw_n;
-		if (ik[2]) inw <= in_;
-		if (i6v) begin
-
-			cwa <= {2'b01, inw, mq[35:32]};
-
-			cwd <= ra_ + rb_ + 32'(rc_);
-		end else if (st == TAIL) begin
-			cwa <= tk ? A_POOL : A_LN;
-			cwd <= tk ? {21'd0, 2'b01, gn, 4'd0} : {28'd0, n};
+		bx_add <= $signed({1'b0, bx_c}) - 8'(tick);
+		bx_nd  <= bx_none;
+		if (!bx_on) begin
+			bx_add <= 8'sd0;
+			owed   <= 11'sd8;
+			bx_f   <= 3'd0;
+			bx_l1  <= 1'b0;
+			bx_l2  <= 1'b0;
 		end else begin
-			cwa <= A_LA + {7'd0, m};
-			cwd <= {21'd0, 2'b01, keep ? gc[4:0] : gn, 4'd0};
-		end
-		ps <= rgo ? 2'd0 : p0 || ps == 2'd1 || ps == 2'd2 ? ps + 2'd1 : ps;
-		if (ps == 2'd1) pe <= eq;
-		else if (ps == 2'd2) pe <= pe - eq;
-		jd <= (jd || rgo) && !act;
-		rs <= rgo;
-		if (rgo) begin
-			rv <= 1'b1;
-			ro <= gc[4:0];
-			ri <= jin;
-			rn <= gn;
-			rl <= sp;
-		end else if (igo) rv <= 1'b0;
-		if (igo) begin
-
-			gh  <= dq + 32'd1;
-			gl  <= dq;
-			il  <= rl;
-
-			io  <= ro;
-			ii  <= ri;
-			in_ <= rn;
-			ion <= 1'b1;
-		end else if (ion) begin
-			ik <= ik + 4'd1;
-			if (ik == 4'd8) begin
-				ion <= 1'b0;
-				ik  <= 4'd0;
+			if (!(owed[10:9] == 2'b10 && bx_add[7])) owed <= owed + 11'(bx_add);  // it stops at -513
+			if (st == LOAD && bx) begin
+				if (!bx_f[0]) bx_l1 <= 1'b1;
+				else if (bx_l1) bx_l2 <= 1'b1;
+			end
+			if (bx_nd) begin
+				bx_f   <= 3'd6;
+				bx_vis <= 1'b0;
+			end else if (st == DONE && fin && run && bx) begin
+				bx_f   <= bx_f + 3'd1;
+				bx_vis <= !none || ovf || bx_vis && bx_f != 3'd0;
+				if (bx_f[0]) bx_l1 <= 1'b0;
 			end
 		end
+	end
+
+	wire step_e = ph && (st == LOAD ? k == 2'd3 : st == WALK ? k[0] : st == FINAL && (!cuta || k[0]));
+	wire la_w = st == FINAL && !ph && k == 2'd0 && !ru;
+	wire ta_w = st == TAIL && !ph;
+	assign cw_n = ph && v3 || la_w || ta_w;
+	always_ff @(posedge clk) begin
+		ph <= !ph;
+		lw <= 1'b0;
+		cw <= cw_n;
+
+		// step 0
+		if (!ph) ra <= {2'b01, ga[4:0], ca};
+		rb <= {1'b1, gb[4:0], ph ? t2 : cb};
+		if (ph) begin
+			v1  <= op;
+			v2  <= v1;
+			v3  <= v2;
+			t1  <= t0;
+			t2 <= t1;
+			t3  <= t2;
+			// +A +B: X + W, Z + W, 2W; -A +B: W - Y, w - S, the divisor (or reversed); a - b
+			ia  <= wm ? cnt == 4'd1 && !ev[1] : st == LOAD ? k == 2'd1 : !k[0];
+			ib  <= wm && (cnt != 4'd1 && cnt != 4'd2 || ev[1]);
+			qa_on <= {!(ru && st == LOAD && k == 2'd3), 1'b1, !col || red && (toon || cuta), !col} &
+				{4{!wm || cnt != 4'd2}};
+			qb_on <= {!(ru && st == LOAD), 1'b1, !col || red && (toon || cutb), !col} & {4{st != FINAL || !k[0]}};
+			new_v  <= wm || new_v && !quiet;
+			fin_v  <= st == FINAL || fin_v && !quiet;
+		end
+
+		// step 1
+		if (!ph) d <= u[31:0];
+
+		// step 3
+		if (!ph) begin
+			b0 <= new_v;
+			b1 <= new_v && (t3[3:2] != 2'b01 || toon || cutb);
+			s1 <= t3[3:2] == 2'b01 && t3[1:0] != 2'd0;
+			s0 <= t3[3:2] == 2'b01;
+		end
+		if (la_w) begin
+			cwa  <= A_LA + {7'd0, ix};
+			cwr  <= {21'd0, 2'b01, ga[4:0], 4'd0};
+			half <= 1'b0;
+		end else if (ta_w) begin
+			cwa  <= k[0] ? A_POOL : A_LN;
+			cwr  <= k[0] ? {21'd0, 2'b01, gn, 4'd0} : {28'd0, n};
+			half <= 1'b0;
+		end else if (ph && v3) begin
+			cwa <= {2'b01, gd, t3};
+			if (!own) cwr <= base + acc[55:24] + 32'(nz && !fin_v);
+			else if (!up) cwr <= 32'd0;
+			half <= fin_v && t3 == 4'd3 && acc[23];
+		end
+
+		if (ph) gd <= g1;
+		if (ph && (st == LOAD || st == WALK || st == FINAL) && k == 2'd1) g1 <= ga[4:0];
+
+		if (ph) k <= step_e ? 2'd0 : k + 2'd1;
+		if (step_e || ph && st == START || st == PREP || st == BUILD && quiet && !cut_go && ev_e) begin
+			ix <= lr;
+			gb <= lg;
+			ga <= st == PREP || st == BUILD ? gb : lg;
+			ru <= lrr;
+		end
+
 		case (st)
 			IDLE:
 			if (run && can) begin
-				st    <= PLANE;
+				st    <= START;
+				nst   <= ocm == 3'd0 ? TAIL : box && bx_l2 ? WALK : LOAD;
+				ph    <= 1'b0;
 				ld    <= 3'd1;
+				bx    <= box;
 				cs2   <= l_cs[1] && !box;
 				n     <= l_ln;
 				bank  <= 1'b0;
-				hl    <= {ocm[3], ocm[0], ocm[4], ocm[1], ocm[5], ocm[2]};
+				ax    <= ocm;
 				pool  <= box ? 5'd16 : 5'd8;
 				pfull <= 1'b0;
-				pcomp <= 2'd3;
 				ovf   <= 1'b0;
-				fh    <= 1'b0;
+				fh    <= box && (bx_out || bx_gone);
 				lw    <= 1'b1;
 				lwb   <= 1'b0;
 				lwi   <= 4'd0;
-				lwd   <= l_la[4:0];
+				lwd   <= {2'd0, l_la[4:0]};
+				if (box && (bx_in || bx_out || bx_gone)) st <= DONE;
 			end
-			PLANE:
-			if (idle_j) begin
-				st    <= WALK;
-				ix    <= nm1;
-				pcomp <= comp;
-				psg   <= sg;
+			START: begin
+				k <= 2'd0;
+				if (ph) st <= nst;
 			end
-			WALK:
-			if (lr == nm1) begin
-				st <= PRIME;
-				pk <= 2'd0;
-			end
-			PRIME: begin
-				pk <= pk + 2'd1;
-				if (pk == 2'd2) begin
-					st  <= BUILD;
-					sub <= 1'b0;
-					m   <= cs;
-				end
-			end
-			BUILD:
-			if (far) begin
-				n  <= cs;
-				fh <= 1'b1;
-				hl <= 6'd0;
-				st <= TAIL;
-				tk <= 1'b0;
-			end else if (act) begin
-				if (keep || mk) begin
+			LOAD:    if (step_e && last) st <= WALK;
+			WALK: begin
+				if (!ph && k[0]) begin
 					lw  <= 1'b1;
-					lwb <= !bank;
-					lwi <= m;
-					lwd <= keep ? gc[4:0] : gn;
-					m   <= m + 4'd1;
+					lwb <= bank && !ru;
+					lwi <= ix;
+					lwd <= {u[32], qa[31], ga[4:0]};
+					if (comp == 2'd2 && !fara && u[32]) fh <= 1'b1;
 				end
-				if (mk) begin
+				if (step_e && last) st <= fh ? TAIL : PREP;
+				ev <= 2'd0;
+				m  <= {2'd0, cs2, 1'b0};
+			end
+			PREP: st <= BUILD;
+			BUILD:
+			if (quiet) begin
+				lwb <= !bank;
+				lwi <= m;
+				lwd <= {2'd0, cut_go ? gn : ga[4:0]};
+				if (cut_go || keep) begin
+					lw <= 1'b1;
+					m  <= m + 4'd1;
+				end
+				cdn <= 1'b0;
+				if (cut_go) begin
+					if (bx && !bx_look) cdn <= 1'b1;
+					else st <= CUT;
 					if (pfull) ovf <= 1'b1;
+				end else begin
+					ev <= ev_e ? 2'd0 : ev + 2'd1;
+					if (ev_e && ix == 4'd0) st <= AXIS;
+				end
+			end
+			CUT:
+			if (ph && (cnt != 4'd0 || !dbusy)) begin
+				cnt <= cnt == cut_l ? 4'd0 : cnt + 4'd1;
+				if (cnt == 4'd4) begin
+					g1 <= gn;
 					if (pool == 5'd31) pfull <= 1'b1;
 					else pool <= pool + 5'd1;
 				end
-				sub <= two;
-				if (bend) begin
-					st   <= DRAIN;
-					n    <= m + 4'(keep || mk);
-					hl   <= hl & ~hl_oh;
-					bank <= !bank;
+				if (cnt == cut_l) begin
+					st  <= BUILD;
+					cdn <= 1'b1;
 				end
 			end
-			DRAIN:
-			if (hl == 6'd0 || n == cs) begin
-				st <= TAIL;
-				tk <= 1'b0;
-			end else st <= PLANE;
-			TAIL:
-			if (!i6v) begin
-				tk <= 1'b1;
-				if (tk) st <= DONE;
+			AXIS: begin
+				st   <= START;
+				nst  <= m == {2'd0, cs2, 1'b0} ? TAIL : ax_n != 3'd0 ? WALK : FINAL;
+				n    <= m;
+				ax   <= ax_n;
+				bank <= !bank;
+				if (bx && (m == 4'd0 || bx_stop)) begin
+					st <= DONE;
+					fh <= ax_n != 3'd0;
+				end
 			end
+			FINAL:   if (step_e && last) st <= TAIL;
+			TAIL:    if (ph && k[0]) st <= DONE;
 			DONE:    if (fin && run) st <= IDLE;
 			default: st <= IDLE;
 		endcase
@@ -435,31 +455,19 @@ module gpu3d_gxclip1 #(
 			lw  <= 1'b1;
 			lwb <= 1'b0;
 			lwi <= {1'b0, ld};
-			lwd <= ld == 3'd1 ? l_la[9:5] : ld == 3'd2 ? l_la[14:10] : l_la[19:15];
+			lwd <= {2'd0, ld == 3'd1 ? l_la[9:5] : ld == 3'd2 ? l_la[14:10] : l_la[19:15]};
 			ld  <= ld == 3'd3 ? 3'd0 : ld + 3'd1;
 		end
 		if (rst) begin
 			st  <= IDLE;
-			jd  <= 1'b0;
-			ps  <= 2'd0;
-			rv  <= 1'b0;
-			rs  <= 1'b0;
-			ion <= 1'b0;
-			ik  <= 4'd0;
-			rd  <= 1'b0;
+			v1  <= 1'b0;
+			v2  <= 1'b0;
+			v3  <= 1'b0;
 			cw  <= 1'b0;
 			lw  <= 1'b0;
 			ld  <= 3'd0;
-			w1v <= 1'b0;
-			w2v <= 1'b0;
-			i1v <= 1'b0;
-			i2v <= 1'b0;
-			i3v <= 1'b0;
-			i4v <= 1'b0;
-			i5v <= 1'b0;
-			i6v <= 1'b0;
-			bw  <= 2'd0;
+			cnt <= 4'd0;
+			cdn <= 1'b0;
 		end
 	end
-
 endmodule
