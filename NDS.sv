@@ -31,12 +31,16 @@ localparam CONF_STR = {
 	"O[9:8],State Slot,1,2,3,4;",
 	"-;",
 	"P1,Display Options;",
-	"P1O[2:1],Screen Layout,Side by Side,Stacked,Single,HDMI+Analog;",
-	"D2P1O[15],Screen Sizes,Equal,Large + Small;",
+	"H5P1O[2:1],Screen Layout,Side by Side,Stacked,Single,HDMI+Analog;",
+	"h5P1O[30],Screens,Both,Single;",
+	"h5H7D2P1O[31],Screen Layout,Side by Side,Stacked;",
+	"h7D7P1O[31],Screen Layout,Side by Side;",
+	"H8D2P1O[15],Screen Sizes,Equal,Large + Small;",
+	"h8D8P1O[15],Screen Sizes,Equal;",
 	"P1O[14],Primary Screen,Top,Bottom;",
 	"D2P1O[20:18],Screen Gap,None,8 Pixels,16 Pixels,24 Pixels,48 Pixels,64 Pixels,96 Pixels;",
 	"P1-;",
-	"P1O[17:16],Screen Rotation,None,Left,Right;",
+	"D9P1O[17:16],Screen Rotation,None,Left,Right;",
 	"D4P1O[27],Rotate Controls,On,Off;",
 	"P1-;",
 	"P1O[122:121],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
@@ -137,6 +141,20 @@ wire  [35:0] ext_bus;
 assign ext_bus[32] = 1'b0;
 assign ext_bus[15:0] = '0;
 
+// On Scaler pick one or both screens apart from the layout, so Single is always available.
+wire scaler   = direct_video && status[29];
+wire single   = scaler ? status[30] : status[2];
+wire dual     = status[2:1] == 2'd3 && !scaler;
+
+// In 480 lines only one of stacking, two sizes and rotation fits.
+// For conflicting saved settings keep the rotation first, then the stack.
+wire turned   = status[17:16] != 2'd0;
+wire stacked  = !single && (scaler ? status[31] && !turned : status[1]);
+wire no_sizes = scaler && (turned || stacked);
+wire sizes    = status[15] && !no_sizes;
+wire no_stack = scaler && (turned || sizes);
+wire no_turn  = scaler && !single && (stacked || sizes);
+
 // Images: 0 the game's save, 1 the DS's firmware, mounted by Main as boot1.vhd, 2 the GBA game's save
 // WIDE: 16 bits at a time, which halves the minutes an untrimmed 512 MiB game takes
 hps_io #(.CONF_STR(CONF_STR), .VDNUM(3), .WIDE(1)) hps_io
@@ -152,8 +170,8 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(3), .WIDE(1)) hps_io
 	.status_in('0),
 	.status_set(1'b0),
 	// 0: a game, 1: a GBA game too, 2: one screen each, 3: no Return to Center, 4: no Rotation,
-	// 5: the 31 kHz picture is already doubled, 6: Direct Video is on
-	.status_menumask({9'd0, direct_video, direct, status[17:16] == 2'd0, ~status[21], status[2], gba_have, have[3]}),
+	// 5: 31 kHz scaler, 6: Direct Video is on, 7 to 9: no stacking, two sizes or rotation
+	.status_menumask({6'd0, no_turn, no_sizes, no_stack, direct_video, scaler, !turned, ~status[21], single, gba_have, have[3]}),
 	.buttons(buttons),
 	.info_req(|notice),
 	.info({4'd0, notice}),
@@ -249,12 +267,12 @@ nds_system nds
 	.restart(status[0] | buttons[1]),
 	.big_sdram(sdram_sz[15] & sdram_sz[1]),
 
-	.set_toggle(status[2:1] == 2'd2),
-	.set_stack(status[2:1] == 2'd1),
-	.set_dual(status[2:1] == 2'd3),
-	.set_direct(direct_video && status[29]),
+	.set_toggle(single && !dual),
+	.set_stack(stacked),
+	.set_dual(dual),
+	.set_direct(scaler),
 	.doubler(|status[6:4] || forced_scandoubler),
-	.set_sizes(status[15]),
+	.set_sizes(sizes),
 	.set_turn(status[17:16]),
 	.set_upright(status[27]),
 	.set_gap(gap),

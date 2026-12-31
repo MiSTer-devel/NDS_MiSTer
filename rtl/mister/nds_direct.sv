@@ -46,24 +46,24 @@ module nds_direct (
 		end
 	end
 
-	// Hold the page for a frame. Only a tall picture needs reducing, by two both ways.
-	logic        show, half = 1'b0, wide;
+	// Hold the page for a frame. A page left over from HDMI may still be too tall.
+	wire         valid = on && ready && fb_h <= 12'd480;
+	logic        show, wide;
 	logic [10:0] page;
 	logic [ 9:0] width = 10'd864, height = 10'd480, left, top;
 	always_ff @(posedge clk) begin
 		if (pixel && last && y == 10'd499) begin
-			show <= on && ready;
-			if (on && ready) begin
-				narrow <= (fb_w <= (fb_h > 12'd480 ? 12'd512 : 12'd256));
-				half   <= fb_h > 12'd480;
+			show <= valid;
+			if (valid) begin
+				narrow <= (fb_w <= 12'd256);
 				wide   <= fb_stride[12];
 				page   <= fb_base[31:21];
 				width  <= fb_w[9:0];
 				height <= fb_h[9:0];
 			end
 		end
-		left <= (narrow ? 10'd144 : 10'd432) - (half ? width >> 2 : width >> 1);
-		top  <= 10'd240 - (half ? height >> 2 : height >> 1);
+		left <= (narrow ? 10'd144 : 10'd432) - (width >> 1);
+		top  <= 10'd240 - (height >> 1);
 		if (rst || !on) show <= 1'b0;
 	end
 
@@ -72,16 +72,17 @@ module nds_direct (
 	wire  [ 9:0] next_y = y == 10'd525 ? 10'd0 : y + 10'd1;
 	wire  [ 9:0] row = next_y - top;
 	logic        fetch, good;
-	logic [ 9:0] sy, got;
+	logic [ 8:0] sy;
+	logic [ 9:0] got;
 	logic [ 6:0] sent;
-	assign dv_addr = {page, wide ? {sy[8:0], sent, 2'd0} : {sy, sent[5:0], 2'd0}};
+	assign dv_addr = {page, wide ? {sy, sent, 2'd0} : {1'b0, sy, sent[5:0], 2'd0}};
 	assign dv_req  = fetch && sent != width[9:3];
 	always_ff @(posedge clk) begin
 		if (dv_ack) sent <= sent + 7'd1;
 		if (dv_valid) got <= got + 10'd1;
-		if (pixel && x == 11'd0 && show && row < (half ? height >> 1 : height) && got == {sent, 3'd0}) begin
+		if (pixel && x == 11'd0 && show && row < height && got == {sent, 3'd0}) begin
 			fetch <= 1'b1;
-			sy    <= half ? row << 1 : row;
+			sy    <= row[8:0];
 			sent  <= 7'd0;
 			got   <= 10'd0;
 		end
@@ -94,7 +95,6 @@ module nds_direct (
 	end
 
 	wire  [ 9:0] col = x[9:0] - left;
-	wire  [ 9:0] sx = half ? col << 1 : col;
 	wire  [17:0] rgb = {dv_data[23:18], dv_data[15:10], dv_data[7:2]};
 	gpu3d_ram #(
 		.W (18),
@@ -104,12 +104,12 @@ module nds_direct (
 		.we   (on ? fetch && dv_valid : line_we),
 		.waddr(on ? {!y[0], got} : line_wa),
 		.wdata(on ? rgb : line_wd),
-		.raddr(on ? {y[0], sx} : line_ra),
+		.raddr(on ? {y[0], col} : line_ra),
 		.rdata(line_rd)
 	);
 
 	// Keep sync in the same place and report just the picture to the scaler.
-	wire picture = !x[10] && col < (half ? width >> 1 : width);
+	wire picture = !x[10] && col < width;
 	always_ff @(posedge clk) begin
 		ce_pixel <= pixel;
 		if (pixel) begin

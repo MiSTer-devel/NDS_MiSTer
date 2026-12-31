@@ -39,7 +39,11 @@ Pick a *State Slot* on the main page, then *Save State* or *Load State*. On the 
 
 On a CRT use *Single* so one screen fills the picture in its right shape. *Side by Side* fits both on the CRT, but narrow. With Direct Video off, *HDMI+Analog* gives each display its own screen. The other layouts, rotation and the gap work on HDMI and on analog video with `vga_scaler=1`.
 
-With `direct_video=1`, *Direct Video Target* starts on *CRT* for native 15 kHz video. For a 31 kHz external scaler on the HDMI port, choose *Scaler*. This enables the layouts, rotation and gap, and turns off the native analog output. Two stacked screens fit with the full 96-pixel gap. Pictures taller than 480 lines are halved both ways. The external scaler handles scaling and effects. On the RetroTINK-4K leave *Auto-Decimate* on *Infoframe* and *Auto-Crop* on, as the number of clocks per pixel depends on the layout.
+With `direct_video=1`, *Direct Video Target* starts on *CRT* for native 15 kHz video. For a 31 kHz external scaler on the HDMI port, choose *Scaler*. This turns off the native analog output. The external scaler handles scaling and effects. On the RetroTINK-4K leave *Auto-Decimate* on *Infoframe* and *Auto-Crop* on, as the number of clocks per pixel depends on the layout.
+
+*Scaler* keeps its own layout and starts with both screens side by side. Pick *Both* or *Single* under *Screens*. With both screens, choose one of *Stacked*, *Large + Small* or *Screen Rotation* at a time so every pixel fits in 480 lines. The other choices grey out. All gaps up to 96 pixels fit. If saved settings combine these choices, rotation takes priority, then stacking. A single screen can always turn.
+
+If the picture on a RetroTINK-4K narrows when the MiSTer menu opens, add `spd_quirk=2` under `[NDS]` in `MiSTer.ini` and reload the core. This keeps the DV1 picture information and stops the menu opening or closing from changing it.
 
 ## Controls
 
