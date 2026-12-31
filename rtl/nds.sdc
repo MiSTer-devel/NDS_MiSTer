@@ -35,6 +35,8 @@ set half [nds_regs {
 }]
 set_multicycle_path -setup -end 1 -from $half -to [get_clocks $clk_2x]
 set_multicycle_path -hold  -end 0 -from $half -to [get_clocks $clk_2x]
+# The register file's RAMs write only at that edge. At the common one they read, so data may change right after it.
+set_multicycle_path -hold  -end 1 -from [nds_regs {*|gpu3d_gxrf:u_rf|wd_q* *|gpu3d_gxrf:u_rf|wd2_q*}] -to [get_clocks $clk_2x]
 
 # The phase of a RAM is taken at the first falling edge, a quarter of a clock later.
 set quarter [nds_regs {
@@ -111,7 +113,6 @@ set_multicycle_path -hold  1 -from $io_from -to $io_to
 # The coverage divider takes its operands two clocks or more after they change.
 set div_from [nds_regs {
 	*|gpu3d_front:u_front|ep_sx[*]*
-	*|gpu3d_front:u_front|ep_neg*
 	*|gpu3d_front:u_front|ps_neg*
 	*|gpu3d_front:u_front|ps_ylen[*]*
 	*|gpu3d_front:u_front|ps_xlen[*]*

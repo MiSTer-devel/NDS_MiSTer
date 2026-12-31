@@ -358,13 +358,15 @@ static u32 command(u8 *r)
 		FILINFO q;
 		return done(f_stat(p, &q) ? FR_NO_FILE : f_chmod(p, W(0x46C), AM_RDO | AM_HID | AM_SYS | AM_ARC));
 	}
-	// An open file can't be deleted or renamed: the next write would hit something else. It isn't emptied either while
-	// a handle may write
-	case 8:  // create; +10: over an old one
-		if (W(0x10) && (f = path_is_open(p))) return handles(f, FA_WRITE) ? DENIED : done(empty(f));
-		e = f_open(&other, p, FA_WRITE | (W(0x10) ? FA_CREATE_ALWAYS : FA_CREATE_NEW));
+	case 8: {  // create. +10 asks for an empty file, but an old one stays: some games do this before each access to a save
+		FILINFO q;
+		if (!f_stat(p, &q)) return q.fattrib & AM_DIR ? DENIED : ALREADY;
+		e = f_open(&other, p, FA_WRITE | FA_CREATE_NEW);
 		if (e == FR_DENIED) return NO_ROOM;
 		return done(e ? e : f_close(&other));
+	}
+	// An open file can't be deleted or renamed: the next write would hit something else. It isn't emptied either while
+	// a handle may write
 	case 9: case 12:  // delete a file, a folder
 		if (path_is_open(p)) return DENIED;
 		e = f_unlink(p);

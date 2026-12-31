@@ -1195,7 +1195,9 @@ module sound (
 
 	assign q_wa = q_wp;
 	assign q_ra = q_rp;
-	assign q_wd = QW'({e4, cb_q, ent[3:0], faddr[24:0], faddr[25:12] == 14'd0 && !e4, burst, f_wp, f_wlap});
+	// below main RAM there is nothing to play (the last words before it are asked for: a burst may run into it)
+	wire q_none = faddr[25:23] == 3'd0 && !(&faddr[22:2]);
+	assign q_wd = QW'({e4, cb_q, ent[3:0], faddr[24:0], q_none && !e4, burst, f_wp, f_wlap});
 
 	logic [3:0] c_wsum;
 	assign c_wsum    = {1'b0, h_wp} + {1'b0, c_rcv};

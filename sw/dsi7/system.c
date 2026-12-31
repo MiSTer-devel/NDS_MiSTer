@@ -465,6 +465,14 @@ void system_start(void)
 	REG32(0x02FFFDF0) = 0x93FBFB06;
 	REG32(0x02FFFDF4) = 0x0000F804;
 	if (!REG32(0x02FFFDFC)) REG32(0x02FFFDFC) = 0x02000400;
+	// the console comes from where the game was sold: America if it was there, else the first country in its header.
+	// Regions: 0 Japan, America, Europe, Australia, China, 5 Korea; languages as in the user settings, a bit each
+	static const u8 languages[8] = {0x01, 0x26, 0x3E, 0x02, 0x40, 0x80, 0x26, 0x26};
+	u32 sold = REG32(0x02FFE1B0), region = 0;
+	if (sold & 2 || !(sold & 0x3F)) region = 1;
+	else while (!(sold >> region & 1)) region++;
+	REG32(0x02FFFD68) = languages[region];
+	REG8(0x02FFFD70) = region;
 	ORIGIN = 3;
 	RAM_SIZE = 4;  // 16 MB
 	REG32(SLOT_LOCK) = REG32(SLOT_LOCK + 4) = 0;

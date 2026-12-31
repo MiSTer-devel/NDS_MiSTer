@@ -279,8 +279,10 @@ module nds_arm7_port import arm_pkg::*; #(
 
 	// ---- slow path state
 	logic        wb_v;  // posted store
-	// (fabric addresses: 28 bits, the ARM7 has nothing from 0x10000000 up)
-	logic [27:0] wb_a;
+	// Fabric addresses: 28 bits, and bit 28 for 0x10000000 and up, where the ARM7 has nothing. A game that reads there
+	// (Scooby-Doo! Unmasked, for sounds it has not loaded) must get 0, not a mirror.
+	wire         i_far = i_addr[31:28] != 4'd0, d_far = d_addr[31:28] != 4'd0;
+	logic [28:0] wb_a;
 	logic [31:0] wb_d;
 	logic [ 3:0] wb_be;
 	logic        wb_l;
@@ -288,7 +290,7 @@ module nds_arm7_port import arm_pkg::*; #(
 	logic        st_p;  // the store the core repeats is already in the buffer
 	wire         d_ims = d_addr[31:5] == 27'h0200010 && (d_addr[4:3] == 2'd1 || d_addr[4:3] == 2'd2);
 	logic rp_v, rp_i, rp_n8;  // read on the fabric: for a fetch line (1) or a data word (0); a block
-	logic [27:5] rp_a;  // the fetch line's address
+	logic [28:5] rp_a;  // the fetch line's address
 	logic [ 2:0] rp_w, rp_k;  // the first word read, words landed
 	logic        rp_f;  // the data read is not for an LDM's later word
 	logic        rp_bad;  // a write met the fetch line
@@ -299,7 +301,7 @@ module nds_arm7_port import arm_pkg::*; #(
 	logic        dl_c;  // it is not the LDM's first
 	wire  [ 5:0] dl_end = {3'd0, d_addr[4:2]} + {1'b0, d_cnt} - 6'd1;  // the LDM's last word, from its line's start
 	logic [ 7:0] il_m[2];  // the fetch lines' words that are there
-	logic [27:5] il_a[2];
+	logic [28:5] il_a[2];
 	// The lines' words are in MLABs ({line, word}): a hit's word comes the cycle after the request
 	logic [31:0] il_q, dl_q;
 	logic        il_new;  // the line to fill next
@@ -322,8 +324,8 @@ module nds_arm7_port import arm_pkg::*; #(
 	// answer: on a DS the two instructions behind a STR were fetched before it stores, the third after.
 	// (In Thumb the third can share the second's word.)
 	wire        i_old = i_kind == FK_REPEAT && ic_ok;
-	wire        il_hit0 = il_m[0][i_addr[4:2]] && il_a[0] == i_addr[27:5] && !vram_chg && (!wb_il[0] || i_old);
-	wire        il_hit1 = il_m[1][i_addr[4:2]] && il_a[1] == i_addr[27:5] && !vram_chg && (!wb_il[1] || i_old);
+	wire        il_hit0 = il_m[0][i_addr[4:2]] && il_a[0] == {i_far, i_addr[27:5]} && !vram_chg && (!wb_il[0] || i_old);
+	wire        il_hit1 = il_m[1][i_addr[4:2]] && il_a[1] == {i_far, i_addr[27:5]} && !vram_chg && (!wb_il[1] || i_old);
 	wire        il_ans = i_req && ireg == 2'd0 && (il_hit0 || il_hit1) && (!i_m || m7_ok);
 	logic       d_blk;  // a fabric data read was refused the read slot (below)
 	logic [4:0] d_blk_n;
@@ -840,7 +842,7 @@ module nds_arm7_port import arm_pkg::*; #(
 					if (st_p || !wb_v) begin
 						if (!st_p) begin
 							wb_v  <= 1'b1;
-							wb_a  <= d_addr[27:0];
+							wb_a  <= {d_far, d_addr[27:0]};
 							wb_d  <= d_wdata;
 							wb_be <= d_be;
 							wb_l  <= d_lock;
@@ -869,12 +871,12 @@ module nds_arm7_port import arm_pkg::*; #(
 					rb_v  <= 1'b0;
 					dl_m  <= 16'd0;
 					dl_a  <= d_addr[27:5];
-					dl_n  <= d_more && d_m ? dl_end[4:3] : 2'd0;
+					dl_n  <= d_more && d_m && !d_far ? dl_end[4:3] : 2'd0;
 					dl_c  <= 1'b0;
 					rp_v  <= 1'b1;
 					rp_i  <= 1'b0;
 					rp_f  <= !d_next;
-					rp_n8 <= d_more && d_m && d_addr[4:2] != 3'd7;
+					rp_n8 <= d_more && d_m && !d_far && d_addr[4:2] != 3'd7;
 					rp_w  <= d_addr[4:2];
 					rp_k  <= 3'd0;
 					if (!busy || f_ack) begin
@@ -906,13 +908,13 @@ module nds_arm7_port import arm_pkg::*; #(
 					end else if (!rp_v && !wb_v && !(d_req && dreg == 2'd0) && !d_blk) begin
 						rp_v         <= 1'b1;
 						rp_i         <= 1'b1;
-						rp_n8        <= i_m || i_addr[27:24] == 4'h6;
-						rp_a         <= i_addr[27:5];
+						rp_n8        <= (i_m || i_addr[27:24] == 4'h6) && !i_far;
+						rp_a         <= {i_far, i_addr[27:5]};
 						rp_w         <= i_addr[4:2];
 						rp_k         <= 3'd0;
 						rp_bad       <= 1'b0;
 						il_f         <= il_new;
-						il_a[il_new] <= i_addr[27:5];
+						il_a[il_new] <= {i_far, i_addr[27:5]};
 						il_m[il_new] <= 8'd0;
 						if (!busy || f_ack) begin
 							busy   <= 1'b1;
@@ -1013,7 +1015,8 @@ module nds_arm7_port import arm_pkg::*; #(
 	assign f_req   = busy;
 	assign f_we    = busy_w;
 
-	assign f_addr  = {4'd0, busy_w ? wb_a : rp_i ? {rp_a, rp_at[2:0], 2'b00} : dl_c ? {dl_a, 5'd0} : d_addr[27:0]};
+	wire [28:0] f_a = busy_w ? wb_a : rp_i ? {rp_a, rp_at[2:0], 2'b00} : dl_c ? {1'b0, dl_a, 5'd0} : {d_far, d_addr[27:0]};
+	assign f_addr  = {{4{f_a[28]}}, f_a[27:0]};
 
 	// a data read goes out with the load's own byte enables (a 16-bit read of a
 	// register with read side effects must stay 16 bits); fetch lines read words

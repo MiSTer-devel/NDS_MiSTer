@@ -187,7 +187,7 @@ module nds_fabric #(
 		endcase
 		if (!cpu) begin
 			// ARM9 high memory: the BIOS, or the boot ROM and save state program, picked by addr[15:14]
-			if (addr[31]) tgt = addr[15] || addr[14] ? T_BOOT : T_BIOS9;
+			if (addr[31]) tgt = addr[30:16] != '1 ? T_NONE : addr[15] || addr[14] ? T_BOOT : T_BIOS9;
 			else case (addr[30:24])
 				7'h02: tgt = T_MAIN;
 				7'h03: tgt = ss_mode && addr[23] ? T_WRAM7 : xram ? T_XRAM : sw_ok ? T_SWRAM : T_NONE;
@@ -200,7 +200,7 @@ module nds_fabric #(
 			endcase
 		end else begin
 			case (addr[31:24])
-				8'h00: tgt = addr[15] ? T_BOOT : T_BIOS7;
+				8'h00: tgt = addr[23:16] != 8'd0 ? T_NONE : addr[15] ? T_BOOT : addr[14] ? T_NONE : T_BIOS7;
 				8'h02: tgt = T_MAIN;
 				8'h03: tgt = (addr[23] || !sw_ok) ? T_WRAM7 : T_SWRAM;
 				8'h04: tgt = T_IO;
