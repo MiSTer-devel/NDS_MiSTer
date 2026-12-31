@@ -138,7 +138,7 @@ module nds_system #(
 	logic [23:2] im_addr;
 	logic [31:0] im_wdata, im_rdata, sd_im_rdata, dd_im_rdata;
 	logic [20:0] save_size;
-	logic        df_req, sv_pending;
+	logic        df_req, sv_pending, sv_fill;
 	assign have = {have_game, fw_have, have_bios};
 
 	// A file that does not fit into DDR3 as a whole, an untrimmed 512 MiB card, comes over the slow link. It is
@@ -243,7 +243,7 @@ module nds_system #(
 		// the DS writes save memory a word at a time on its video memory port
 		.save_mark (vm_req && vm_we && sd_vm_ack && vm_addr[20]),
 		.gba_mark  (vm_req && vm_we && sd_vm_ack && vm_addr[20:17] == 4'b0110),
-		.save_byte (vm_be != 4'hF),
+		.save_fill (sv_fill),
 		.save_block(vm_addr[19:9]),
 		.fw_mark   (sr_req && sr_fw && sr_we && fw_ack || df_req && dd_im_ack),
 		.fw_block  (df_req ? df_at[15:7] : sr_addr[17:9]),
@@ -596,6 +596,7 @@ module nds_system #(
 		.sv_loaded  (save_size),
 		.sv_new,
 		.sv_wr      (),
+		.sv_fill,
 		.gba_on,
 		.gba_wr     (),
 		.rumble     (rum_tick),
