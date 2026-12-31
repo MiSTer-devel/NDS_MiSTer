@@ -185,7 +185,8 @@ always @(posedge clk_video) begin
 								);
 			osd_hcnt <= 0;
 			osd_hcnt2 <= 0;
-			if(info && rot == 1) osd_hcnt2 <= 22'd128-infoh;
+			// Reverse only the active rows. Loading messages use the first eight of the menu's sixteen.
+			if(rot == 1) osd_hcnt2 <= 22'd128-osd_w;
 		end
 		if (osd_hcnt+1 == osd_w) osd_de[0] <= 0;
 
