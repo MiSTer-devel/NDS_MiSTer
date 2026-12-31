@@ -21,7 +21,7 @@ module nds_controls (
 	input  logic [15:0] stick_pad,   // as a D-pad
 	input  logic [ 1:0] turn,        // the picture: 1 turned left, 2 right
 	input  logic [24:0] mouse,       // hps_io's ps2_mouse
-	input  logic        set_toggle,  // menu: toggle mode, else both screens
+	input  logic [ 1:0] set_mode,    // menu: side by side, stacked, toggle, or one screen each
 	input  logic        set_sizes,   // menu: a large and a small screen, when both are shown
 	input  logic        set_lower,   // menu: the lower screen is the primary one
 	input  logic        set_center,  // menu: the cursor goes back to the middle with the stick
@@ -60,21 +60,21 @@ module nds_controls (
 	logic [11:0] kept;  // down since before Alt: they stay the game's, so that a run goes on
 	wire  [11:0] game = btn & ~taken & (alt ? ~SHIFTED | kept : 12'hFFF);
 	wire  [11:0] extra = alt ? btn & SHIFTED & ~kept : 12'd0;
-	// An analog trigger near its threshold comes and goes. A screen button counts as let go when it has been up for
-	// five frames, so each press works once.
+	// With Alt on a trigger, it can come and go while Y or Select is still down.
+	wire         swap = joy[13] || extra[7] || (joy[7] && taken[7]);
+	wire         mode = joy[14] || extra[10] || (joy[10] && taken[10]);
+	// Count a press at once. A trigger has to stay up for five frames before the next one.
 	localparam logic [2:0] UP = 3'd5;
 	logic [ 2:0] up_swap, up_mode;  // frames still to go
-	wire         r_swap = joy[13] || extra[7], r_mode = joy[14] || extra[10];
-	wire         p_swap = r_swap || up_swap != 3'd0;
-	wire         p_mode = r_mode || up_mode != 3'd0;
-	logic        swap_q, mode_q, flip_mode, flip_scr, set_t, set_s, set_l;
-	localparam logic [4:0] PEEK = 5'd25;  // frames, a third of a second and UP: from here on it is held, not tapped
-	logic [ 4:0] held;
-	logic        swapped;                  // by the press that still lasts
+	logic        flip_mode, flip_scr;
+	wire  [ 3:0] settings = {set_mode, set_sizes, set_lower};
+	logic [ 3:0] set_q;
+	localparam logic [4:0] PEEK = 5'd25;  // a third of a second and UP
+	logic [ 4:0] held;  // from 1 at the press to PEEK, 0 when there is no swap to undo
 	wire         seen = !toggle || lower;  // the lower screen shows
 
-	assign toggle = set_toggle ^ flip_mode;
-	assign lower  = set_lower ^ ((toggle || set_sizes) && flip_scr);
+	assign toggle = (set_mode == 2'd2) ^ flip_mode;
+	assign lower  = set_lower ^ flip_scr;
 	assign lid    = extra[6];
 	assign blow   = extra[5];
 	assign keys   = {game[7], game[6], game[8], game[9], game[2], game[3], game[1], game[0], game[11], game[10], game[5], game[4]};
@@ -139,25 +139,21 @@ module nds_controls (
 	always_ff @(posedge clk) begin
 		taken  <= btn & (taken | extra);
 		kept   <= btn & ~taken & (kept | {12{!alt}});
-		swap_q <= p_swap;
-		mode_q <= p_mode;
-		if (r_swap) up_swap <= UP;
+		if (swap) up_swap <= UP;
 		else if (frame && up_swap != 3'd0) up_swap <= up_swap - 3'd1;
-		if (r_mode) up_mode <= UP;
+		if (mode) up_mode <= UP;
 		else if (frame && up_mode != 3'd0) up_mode <= up_mode - 3'd1;
-		if (frame && held != PEEK) held <= held + 5'd1;
-		if (p_swap && !swap_q && (toggle || set_sizes)) begin
+		if (swap && up_swap == 3'd0) begin
 			flip_scr <= !flip_scr;
-			swapped  <= 1'b1;
-			held     <= 5'd0;
-		end else if (!p_swap && swapped) begin
+			held     <= 5'd1;
+		end else if (frame && !swap && up_swap == 3'd1) begin
 			if (held == PEEK) flip_scr <= !flip_scr;
-			swapped <= 1'b0;
-		end
-		if (p_mode && !mode_q) {flip_mode, flip_scr, swapped} <= {!flip_mode, 2'b00};
+			held <= 5'd0;
+		end else if (frame && held != 5'd0 && held != PEEK) held <= held + 5'd1;
+		if (mode && up_mode == 3'd0) {flip_mode, flip_scr, held} <= {!flip_mode, 6'd0};
 		// a change in the menu wins over the buttons
-		{set_t, set_s, set_l} <= {set_toggle, set_sizes, set_lower};
-		if ({set_t, set_s, set_l} != {set_toggle, set_sizes, set_lower}) {flip_mode, flip_scr, swapped} <= 3'b000;
+		set_q <= settings;
+		if (set_q != settings) {flip_mode, flip_scr, held} <= 7'd0;
 		if (frame) begin
 			px <= move(px, sx, MAX_X);
 			py <= move(py, sy, MAX_Y);
@@ -177,8 +173,9 @@ module nds_controls (
 		end
 		if (rst) begin
 			{flip_mode, flip_scr, m_btn} <= 3'd0;
-			{swapped, held}              <= 6'd0;
-			{up_swap, up_mode}           <= 6'd0;
+			held                         <= 5'd0;
+			up_swap                      <= swap ? UP : 3'd0;
+			up_mode                      <= mode ? UP : 3'd0;
 			taken                        <= 12'd0;
 			kept                         <= 12'd0;
 			px                                <= {8'd128, 4'd0};

@@ -9,7 +9,7 @@
 //             gap            |bottom|         +------+ +------+
 //                            +------+
 //
-// On the left is the primary screen; with turned screens the one that is there when a DS is held that way.
+// Stacked or turned like a book, the screens start in DS order. A swap trades equal screens or changes which is large.
 //
 // Each DS line is drawn when both screens' pixels are in. Unturned screens go to memory in bursts of 32 pixels.
 // Turned ones make a column of every line, so each pair of pixels is a write of its own.
@@ -99,7 +99,8 @@ module nds_layout (
 	logic        turned;
 	always_ff @(posedge clk) begin
 		turned <= set.turn != 2'd0;
-		second <= set.one ? !set.lower : set.stacked ? 1'b1 : set.turn == 2'd1 ? 1'b1 : set.turn == 2'd2 ? 1'b0 : !set.lower;
+		if (set.one || (!set.stacked && set.turn == 2'd0)) second <= !set.lower;
+		else second <= (set.stacked || set.turn[0]) ^ (!set.sizes && set.lower);
 		w0     <= turned ? 10'd192 : 10'd256;
 		h0     <= turned ? 10'd256 : 10'd192;
 		big1   <= set.sizes && set.lower != second;
@@ -123,7 +124,9 @@ module nds_layout (
 	} state_t;
 	state_t      s;
 	logic [ 1:0] pic;
-	set_t        last[3];  // the arrangement each picture was drawn with
+	// Swapping screens needs no clear unless it moves the large one. The gap is even.
+	wire  [10:0] shape = {set.one, set.stacked, turned, set.sizes, big2, set.gap[6:1]};
+	logic [10:0] last[3];  // the arrangement each picture was drawn with
 	logic [ 2:0] clean = 3'd0;  // ... and that it was
 	logic        going;  // this picture has its first line
 	logic [ 3:0] settle;
@@ -186,8 +189,8 @@ module nds_layout (
 				settle <= settle + 4'd1;
 				c      <= 18'd0;
 				if (&settle && f_n == 6'd0) begin
-					going <= clean[pic] && last[pic] == set;
-					s     <= clean[pic] && last[pic] == set ? S_LINE : S_CLEAR;
+					going <= clean[pic] && last[pic] == shape;
+					s     <= clean[pic] && last[pic] == shape ? S_LINE : S_CLEAR;
 				end
 			end
 			S_CLEAR:
@@ -196,7 +199,7 @@ module nds_layout (
 				c <= c + 18'd1;
 				if (&c) begin
 					clean[pic] <= 1'b1;
-					last[pic]  <= set;
+					last[pic]  <= shape;
 					s          <= S_WAIT;
 				end
 			end
