@@ -201,7 +201,7 @@ module gpu3d_gxfin #(
 	output logic [ 1:0] l_cs,
 	output logic        vdot,  // every vertex on one dot and beyond DISP_1DOT_DEPTH
 
-	// dv_q = floor(n * 2^24 / d), n <= d, d > 0. dv_req reserves the divider rows; dv_busy falls once they are
+	// dv_q = floor(n * 2^31 / d), n <= d, d > 0. dv_req reserves the divider rows; dv_busy falls once they are
 	// free. Then dv_x is d with dv_gd, and n with dv_go, which starts; dv_busy falls when dv_q is ready. dv_take
 	// releases the rows.
 	input  logic        dv_req,
@@ -210,7 +210,7 @@ module gpu3d_gxfin #(
 	input  logic        dv_go,
 	input  logic [31:0] dv_x,
 	output logic        dv_busy,
-	output logic [24:0] dv_q
+	output logic [31:0] dv_q
 );
 
 	// copies of register-file words
@@ -369,7 +369,7 @@ module gpu3d_gxfin #(
 	// W is kept twice: d1 for the DSP, d, with its half below, for the divider rows and results.
 	logic [5:0] fg;
 	logic       fa;
-	localparam int RW = 33, QW = 25;
+	localparam int RW = 33, QW = 32;
 	logic [  23:0] d1;
 	logic [RW-2:0] d;
 	logic pc, h1;  // a clip group; its W's half
@@ -451,11 +451,11 @@ module gpu3d_gxfin #(
 			wz  <= d1 == 24'd0 && !h1 && !dv_gd;
 		end
 		zph <= t[9] || zph && !t[14];
-		r   <= pl ? '0 : dvg ? RW'(dv_x[31:3]) : r3[RW:1];
+		r   <= pl ? '0 : dvg ? RW'(dv_x[31:2]) : r3[RW:1];
 
 		pr  <= pl ? {p[40], p[39] && !t[3], p[38:14]} : '0;
 
-		sr  <= pl ? {1'b0, p[13:0]} : {sr[11:0], 3'd0} | {{3{dvg}} & dv_x[2:0], 12'd0};
+		sr  <= pl ? {1'b0, p[13:0]} : {sr[11:0], 3'd0} | {{2{dvg}} & dv_x[1:0], 13'd0};
 
 		// for W = 0: FX and FY 0, z 3FFFh
 		if (dvg || dvb || t[4] || fa || zph)
@@ -463,7 +463,7 @@ module gpu3d_gxfin #(
 		if (t[9]) {hf, w15} <= {nb[3], nb[2], wz1, gt, d[16]};
 	end
 
-	// The clip unit's division, 27 steps on the same rows.
+	// The clip unit's division, 33 steps on the same rows.
 	assign dvg = dv_go;
 
 	logic dst, rbz;
@@ -476,7 +476,7 @@ module gpu3d_gxfin #(
 
 		d_own <= !rst && (dv_go || dv_req || (dst ? !take : d_own));
 		dst   <= !rst && (dv_go || dst && !take);
-		dvb   <= !rst && (dv_go || dvb && !q[24]);
+		dvb   <= !rst && (dv_go || dvb && !q[30]);
 	end
 
 	// Store port B

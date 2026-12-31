@@ -350,7 +350,21 @@ savelist_pc:
 4:      ldr     r0, [r9, #4]
         cmp     r0, #2
         bne     4b
-        mov     r0, #3
+        ldr     r0, [r9, #0x18]         @ 0xF18 bit 2: a DSi's game, for which sw/dsiboot does the rest
+        tst     r0, #4
+        beq     6f
+        mov     r0, #8                  @ (it lies behind the SRAM's window)
+        strb    r0, [r9, #0x1C]
+        ldr     r1, =0x03844000
+        mov     r2, #0x8000             @ to the ITCM
+5:      ldr     r0, [r1], #4
+        str     r0, [r2], #4
+        tst     r2, #0x2000
+        beq     5b
+        ldr     sp, =0x03003F00
+        mov     lr, pc
+        mov     pc, #0x8000
+6:      mov     r0, #3
         str     r0, [r9, #4]
 
         @ ---- registers and jump (SVC mode, IRQs off, as after reset)

@@ -6,6 +6,7 @@
 //   ARM9  0x240-0x249 VRAMCNT, WRAMCNT, 0x060 DISP3DCNT (0x320-0x7FF go to nds_gpu3d)
 //   ARM7  0x134 RCNT, 0x136 EXTKEYIN, 0x204 EXMEMSTAT, 0x240 VRAMSTAT/WRAMSTAT
 //   ARM7  0x300 POSTFLG/HALTCNT, 0x304 POWCNT2, 0x308 BIOSPROT
+//   ARM9  0x4000-0x41FF a DSi's switches and new DMA (nds_dsi)
 //   both  0xF00-0xF27 core registers for the boot program (not DS registers)
 module nds_io (
 	input  logic        clk,
@@ -52,6 +53,9 @@ module nds_io (
 	output logic [31:0] gxp_rdata,
 	input  logic        gx_ovf,   // DISP3DCNT bit 13: polygon/vertex RAM overflow
 	input  logic        gx_udf,   // DISP3DCNT bit 12: RDLINES underflow
+	output logic        dsi_req,  // nds_dsi, as the WiFi block
+	input  logic        dsi_ack,
+	input  logic [31:0] dsi_rdata,
 	output logic        wf_req,   // the WiFi block (ARM7 0x04800000+): answered with wf_ack
 	input  logic        wf_ack,
 	input  logic [31:0] wf_rdata,  // 0 but in the clock after wf_ack, which is io_ack's
@@ -67,6 +71,7 @@ module nds_io (
 	input  logic        pen_down,
 	input  logic        lid_closed,
 	input  logic        mem_dirty,  // main RAM / VRAM power up random (the boot program clears them)
+	input  logic        dsi_game,   // the boot program starts a DSi's game
 	input  logic        fw_boot,    // start the firmware, not the game directly
 	input  logic  [7:0] save_info,  // static: {tables valid, type, .sav size valid, type}
 	input  logic        rtc_valid,  // date and time (BCD 0xYYYYMMDD, 0x00HHMMSS), static once valid,
@@ -100,6 +105,7 @@ module nds_io (
 	wire [21:0] wa = io_addr[23:2];
 	wire a9 = !io_cpu;
 	wire wr = io_req && io_we;
+	wire dsi = bootctl[9];
 	wire disp_word = a9 ? (wa[11:0] <= 12'h017 || (wa[11:0] >= 12'h019 && wa[11:0] <= 12'h01B) ||
 						   (wa[11:0] >= 12'h400 && wa[11:0] <= 12'h417) || wa[11:0] == 12'h41B) :
 		wa[11:0] == 12'h001;
@@ -115,7 +121,8 @@ module nds_io (
 		D_MISC,
 		D_SND,
 		D_GX,
-		D_WIFI
+		D_WIFI,
+		D_DSI
 	} dev_t;
 	dev_t dev;
 
@@ -125,6 +132,8 @@ module nds_io (
 		if (io_cart_hit) begin
 			dev = D_CART;
 		end else if (!a9 && wa[21]) dev = D_WIFI;
+		else if (dsi && a9 && wa[21:7] == 15'h0020) dev = D_DSI;
+		else if (dsi && !a9 && wa >= 22'h02C && wa <= 22'h037) dev = D_NONE;  // (the channels are the ARM9's)
 		else if (wa == 22'h04_0000) dev = D_SYS;  // 0x4100000 IPCFIFORECV
 		else if (wa[21:12] == 10'd0) begin
 			// 0x04000000-0x04003FFF
@@ -207,6 +216,7 @@ module nds_io (
 	assign gx_req  = io_req && dev == D_GX;
 
 	assign wf_req  = req7 && dev == D_WIFI;
+	assign dsi_req = io_req && dev == D_DSI;
 
 	// keys
 	wire [9:0] keyin = ~keys[9:0];
@@ -467,7 +477,7 @@ module nds_io (
 		if (a9 && !gx_real && wa[11:0] == 12'h180) misc_r |= {gx_irqmode, 3'd0, 1'b1, 1'b1, 25'd0};
 
 
-		if (wa[11:0] == 12'h3C6) misc_r |= {30'd0, fw_boot, mem_dirty};  // 0xF18
+		if (wa[11:0] == 12'h3C6) misc_r |= {29'd0, dsi_game, fw_boot, mem_dirty};  // 0xF18
 		// 0xF1C: [7:0] save information (the boot program's save type), [22:16] nds_ss's status (the
 		// save state program). Both must be in this one word.
 		if (wa[11:0] == 12'h3C7) misc_r |= {9'd0, ss_rd, 8'd0, save_info};
@@ -497,12 +507,12 @@ module nds_io (
 				misc_q   <= misc_r;
 				snd_stub <= dev == D_MISC && !a9 && wa[11:8] == 4'h1 && !snd_real;
 				snd_cnt  <= wa[1:0] == 2'd0;  // SOUNDxCNT word (channel stride 16 bytes)
-				if (dev == D_SND || dev == D_WIFI) snd_wait <= 1'b1;
+				if (dev == D_SND || dev == D_WIFI || dev == D_DSI) snd_wait <= 1'b1;
 				else if (dev == D_GX) gx_wait <= 1'b1;
 				else if (io_we && dev == D_MISC && vc_hold) vc_wait <= 1'b1;
 				else io_ack <= 1'b1;
 			end
-			if (snd_wait && (dev_q == D_WIFI ? wf_ack : snd_ack)) begin
+			if (snd_wait && (dev_q == D_WIFI ? wf_ack : dev_q == D_DSI ? dsi_ack : snd_ack)) begin
 				snd_wait <= 1'b0;
 				io_ack   <= 1'b1;
 			end
@@ -534,7 +544,7 @@ module nds_io (
 	wire [31:0] rd_b;
 
 	(* keep = 1 *)wire [31:0] rd_k;
-	assign rd_k    = disp_rdata | snd_rdata | {cart_rdata[31:16] | spi_rdata[31:16] | wf_rdata[31:16], 16'd0};
+	assign rd_k    = disp_rdata | snd_rdata | dsi_rdata | {cart_rdata[31:16] | spi_rdata[31:16] | wf_rdata[31:16], 16'd0};
 	assign rd_b    = rd_k;
 
 	// (the RTC's word is a byte)

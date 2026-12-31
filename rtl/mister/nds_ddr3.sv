@@ -4,6 +4,7 @@
 //   0x1FF00000  WiFi mailbox, 64 KiB (wl_*), shared with Main; layout in nds_wifi. Linux's memory ends below it
 //   0x20600000  3D line ring, 256 KiB (nds_top's rg_*)
 //   0x20640000  firmware, 256 KiB (sr_*, sr_sel 2)
+//   0x20680000  the font of DSi games, up to 1 MiB (cr_* with bits 30 and 29)
 //   0x20800000  three pictures for HDMI (nds_layout)
 //   0x20F00000  save states, 4 slots (nds_states)
 //   0x22800000  game card (cr_*), written there by Main itself; or by nds_system, if the file is too long for that
@@ -102,7 +103,7 @@ module nds_ddr3 (
 	output logic        DDRAM_WE
 );
 	localparam logic [28:0] OURS = 29'(32'h2060_0000 >> 3), CARD = 29'(32'h2280_0000 >> 3),
-		GBA = 29'(32'h3E00_0000 >> 3), NAND = 29'(32'h3D00_0000 >> 3);
+		GBA = 29'(32'h3E00_0000 >> 3), NAND = 29'(32'h3D00_0000 >> 3), FONT = 29'(32'h2068_0000 >> 3);
 
 	typedef enum logic [2:0] {
 		T_RING,
@@ -223,7 +224,8 @@ module nds_ddr3 (
 			DDRAM_BURSTCNT <= 8'd4;
 		end
 		if (go_cr) begin
-			DDRAM_ADDR     <= cr_addr[30] ? NAND + {8'd0, cr_addr[23:4], cr_we && cr_word[3]} :
+			DDRAM_ADDR     <= &cr_addr[30:29] ? FONT + {12'd0, cr_addr[19:4], cr_we && cr_word[3]} :
+				cr_addr[30] ? NAND + {8'd0, cr_addr[23:4], cr_we && cr_word[3]} :
 				cr_addr[29] ? GBA + {7'd0, cr_addr[24:4], 1'b0} : CARD + {3'd0, cr_addr[28:4], cr_we && cr_word[3]};
 			DDRAM_BURSTCNT <= cr_we ? 8'd1 : 8'd2;
 			DDRAM_WE       <= cr_we;

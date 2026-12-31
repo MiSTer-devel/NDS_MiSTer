@@ -16,7 +16,10 @@ module nds_sys #(
 ) (
 	input  logic        clk,
 	input  logic        rst,
-	input  logic        tick,    // register port from here
+	input  logic        tick,
+	input  logic        dsi,     // the ARM7's DMA channels are the ARM9's new ones, IRQ 28-31
+	output logic [ 3:0] ndma_en, // these run
+	// register port from here
 	input  logic        io_req,
 	input  logic        sys_rd,  // a read of a word answered here (nds_io)
 	input  logic        io_tmr,  // io_pre && d_tmr, registered in the fabric (timing)
@@ -251,6 +254,7 @@ module nds_sys #(
 	sys_dma u_dma (
 		.clk,
 		.rst,
+		.dsi,
 		.cnt_we   (wr && d_dma && dsel == 2'd2 && cnt_ok),
 		.cpu      (io_cpu),
 		.ch       (dch),
@@ -285,6 +289,8 @@ module nds_sys #(
 		.irq9     (dirq9),
 		.irq7     (dirq7)
 	);
+
+	assign ndma_en = dma_en[7:4];
 
 	logic [31:0] t9_rd, t7_rd;
 	logic [3:0] tirq9, tirq7;
@@ -365,7 +371,7 @@ module nds_sys #(
 		.be   (io_be),
 		.sel  (isel),
 		.wdata(io_wdata),
-		.src  (irq_ext9 | {13'd0, pirq9, 4'd0, dirq9, 1'b0, tirq9, 3'd0}),
+		.src  (irq_ext9 | {dirq7 & {4{dsi}}, 9'd0, pirq9, 4'd0, dirq9, 1'b0, tirq9, 3'd0}),
 		.put  (if_put),
 		.rd_ie(),
 		.rd_if(i9_if),
@@ -380,7 +386,7 @@ module nds_sys #(
 		.be   (io_be),
 		.sel  (isel),
 		.wdata(io_wdata),
-		.src  (irq_ext7 | {13'd0, pirq7, 4'd0, dirq7, 1'b0, tirq7, 3'd0}),
+		.src  (irq_ext7 | {13'd0, pirq7, 4'd0, dirq7 & {4{!dsi}}, 1'b0, tirq7, 3'd0}),
 		.put  (if_put),
 		.rd_ie(i7_ie),
 		.rd_if(i7_if),

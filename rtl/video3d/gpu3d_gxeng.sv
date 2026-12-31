@@ -196,9 +196,9 @@ module gpu3d_gxeng #(
 	logic        [EAW-1:0] dp_r;
 	logic        [   31:0] R;  // the adder's result
 
-	logic        [   55:0] acc;  // the clip unit's product
+	logic        [   62:0] acc;  // the clip unit's product
 	logic div_busy;
-	logic [24:0] div_q;
+	logic [31:0] div_q;
 
 	// RAM counts, BOX_TEST result, write address and enable down the pipeline
 	logic [11:0] np_r;
@@ -1586,7 +1586,7 @@ module gpu3d_gxeng #(
 		.x (p_x)
 	);
 
-	always_ff @(posedge clk) acc <= {{p_hh[23:0], p_ll[31:16]} + {{6{p_x[33]}}, p_x}, p_ll[15:0]};
+	always_ff @(posedge clk) acc <= {{p_hh[30:0], p_ll[31:16]} + {{13{p_x[33]}}, p_x}, p_ll[15:0]};
 
 	// The vertex front: what it does with the head entry.
 	wire k_col = !mp && e_hidx == FF_HCOLOR;

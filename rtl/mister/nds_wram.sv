@@ -15,14 +15,19 @@
 //
 //   0xA8000  the 32 KiB from 0x20000 on         0xB0000  the program, for the copy at every start
 //
-// The program comes in the bitstream as the first contents of the work RAM, the built-in BIOSes in their places.
-// All three move to SDRAM once, before the DS runs for the first time.
+// Two more parts are for DSi games, in the 2 MiB behind that memory (hi_addr[21]):
+//
+//   0x40000  their start-up program, ARM7 program and BIOSes     0x80000  512 KiB of extra work RAM
+//
+// All these programs come in the bitstream as first contents of the block RAM: the save state program in the first
+// 16 KiB, the DSi games' at the same places of their part, up to 0x17FFF, the built-in BIOSes in theirs. They move
+// to SDRAM once, before the DS runs for the first time.
 module nds_wram (
 	input  logic        clk,
 	input  logic        rst,
 	input  logic        fr_req,
 	input  logic        fr_we,
-	input  logic [17:2] fr_addr,
+	input  logic [19:2] fr_addr,
 	input  logic [ 3:0] fr_be,
 	input  logic [31:0] fr_wdata,
 	input  logic        fr_burst,
@@ -48,7 +53,7 @@ module nds_wram (
 	output logic        moved = 1'b0,  // the save state program is in place: the DS may run
 	output logic        hi_req = 1'b0,
 	output logic        hi_we,
-	output logic [20:2] hi_addr,
+	output logic [21:2] hi_addr,
 	output logic [ 3:0] hi_be,
 	output logic [31:0] hi_wdata,
 	input  logic        hi_ack,
@@ -56,17 +61,18 @@ module nds_wram (
 );
 	logic [ 1:0] left;  // words of a burst still to come
 	logic [ 1:0] w;  // word of the 16 bytes read now
-	logic        high;  // the access is in the upper half
+	logic        high;  // the access is not in the lower half
+	wire         fr_hi = fr_addr[19:17] != 3'd0;
 	wire         start = fr_req && !fr_done && !high;
-	wire  [17:2] at = start ? fr_addr : {fr_addr[17:4], w};
+	wire  [16:2] at = start ? fr_addr[16:2] : {fr_addr[16:4], w};
 	logic [31:0] a_q, b_q;
 
 	// ---- the lower half
 	wire         sr_ss = sr_sel == 2'd3 && sr_addr[15];  // the save state program
 	wire         sr_bios = !sr_sel[1];
-	logic [13:0] mv = 14'd0;  // words moved: 4,096 of the program, 4,096 and 1,024 of the BIOSes
+	logic [16:2] mv = 15'd0;  // the word that moves, up to the ARM9 BIOS's end
 	logic [ 1:0] mv_s = 2'd0;
-	wire  [16:2] mv_at = {mv[13:12] == 2'd0 ? 3'b000 : mv[12] ? 3'b110 : 3'b111, mv[11:0]};
+	localparam logic [16:2] MV_END = 15'(32'h1D000 >> 2);
 	function automatic logic [20:2] bios_at(input logic is_7, input logic file, input logic [13:2] a);
 		bios_at = is_7 ? {5'b01011, file, !file, a} : {8'b01011110, file, a[11:2]};
 	endfunction
@@ -76,11 +82,11 @@ module nds_wram (
 		.INIT("rtl/mister/wram.mif")
 	) u_ram (
 		.clk,
-		.a_addr  (at[16:2]),
-		.a_we    (start && fr_we && !fr_addr[17] ? fr_be : 4'd0),
+		.a_addr  (at),
+		.a_we    (start && fr_we && !fr_hi ? fr_be : 4'd0),
 		.a_d     (fr_wdata),
 		.a_q,
-		.b_addr  (moved ? {4'b1111, sr_addr[12:2]} : mv_at),
+		.b_addr  (moved ? {4'b1111, sr_addr[12:2]} : mv),
 		.b_astall(1'b0),
 		.b_q
 	);
@@ -104,12 +110,12 @@ module nds_wram (
 	assign sr_rdata = hi_s ? hi_q : b_q;
 	logic sr_low;
 	always_ff @(posedge clk) begin
-		fr_done <= (start && !fr_addr[17]) || (!high && left != 2'd0);
+		fr_done <= (start && !fr_hi) || (!high && left != 2'd0);
 		fr_last <= start ? !(fr_burst && !fr_we) : left == 2'd1;
 		if (start) begin
 			left <= fr_burst && !fr_we ? 2'd3 : 2'd0;
 			w    <= fr_addr[3:2] + 2'd1;
-			high <= fr_addr[17];
+			high <= fr_hi;
 		end else if (!high && left != 2'd0) begin
 			left <= left - 2'd1;
 			w    <= w + 2'd1;
@@ -125,14 +131,14 @@ module nds_wram (
 			end else if (high && !fr_done) begin
 				hi_req   <= 1'b1;
 				hi_we    <= fr_we;
-				hi_addr  <= {6'b010101, fr_addr[14:4], fr_addr[3:2]};
+				hi_addr  <= fr_addr[19] ? {3'b100, fr_addr[18:2]} : fr_addr[18] ? {4'b1010, fr_addr[17:2]} : {7'b0010101, fr_addr[14:2]};
 				hi_be    <= fr_be;
 				hi_wdata <= fr_wdata;
 				h        <= H_FR;
 			end else if (sr_req && (sr_ss || sr_bios) && !sr_ack) begin
 				hi_req  <= 1'b1;
 				hi_we   <= 1'b0;
-				hi_addr <= sr_ss ? {7'b0101100, sr_addr[13:2]} : bios_at(sr_sel[0], sr_sel[0] ? use_7 : use_9, sr_addr[13:2]);
+				hi_addr <= sr_ss ? {8'b0010_1100, sr_addr[13:2]} : bios_at(sr_sel[0], sr_sel[0] ? use_7 : use_9, sr_addr[13:2]);
 				h       <= H_SR;
 			end else if (ld_busy) begin
 				hi_req   <= 1'b1;
@@ -169,18 +175,19 @@ module nds_wram (
 			H_MOVE: begin
 				// read, wait for the word, write it
 				if (mv_s != 2'd2) mv_s <= mv_s + 2'd1;
-				else if (!hi_req && !hi_ack && mv != 14'h2400) begin
+				else if (!hi_req && !hi_ack && mv != MV_END) begin
 					hi_req   <= 1'b1;
 					hi_we    <= 1'b1;
 					hi_be    <= 4'hF;
-					hi_addr  <= mv[13:12] == 2'd0 ? {7'b0101100, mv[11:0]} : bios_at(mv[12], 1'b0, mv[11:0]);
+					hi_addr  <= mv < 15'h1000 ? {8'b0010_1100, mv[13:2]} : mv < 15'h6000 ? {5'b10100, mv} :
+						bios_at(!mv[14], 1'b0, mv[13:2]);
 					hi_wdata <= b_q;
 				end
 				if (hi_ack) begin
-					mv   <= mv + 14'd1;
+					mv   <= mv + 15'd1;
 					mv_s <= 2'd0;
 				end
-				if (mv == 14'h2400) begin
+				if (mv == MV_END) begin
 					moved <= 1'b1;
 					h     <= H_IDLE;
 				end

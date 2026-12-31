@@ -42,7 +42,7 @@ localparam CONF_STR = {
 	"P2O[6:4],Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
 	"P2-;",
 	"P2O[13:12],Stereo Mix,None,25%,50%,100%;",
-	"P6,Touch;",
+	"P6,Touch Controls;",
 	"P6-;",
 	"P6O[26],Touch Stick,Right,Left;",
 	"P6O[21],Return to Center,Off,On;",
@@ -76,14 +76,16 @@ localparam CONF_STR = {
 	"No save state possible now,",
 	"Game too large,",
 	"GBA games do not run,",
-	"Encrypted game: needs boot1.rom;",
+	"Encrypted game: needs boot1.rom,",
+	"DSi games need 64 MB of SDRAM,",
+	"Needs the DSi font: boot2.rom;",
 	"v,1;",  // count up when options change their meaning: everyone's settings go back to the defaults
 	"V,v", `BUILD_DATE
 };
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
-wire clk_sys, clk_2x, clk_sys_e, locked;
+wire clk_sys, clk_2x, clk_sys_e, clk_dq, locked;
 pll pll
 (
 	.refclk(CLK_50M),
@@ -91,6 +93,7 @@ pll pll
 	.outclk_0(clk_sys),
 	.outclk_1(clk_2x),
 	.outclk_2(clk_sys_e),
+	.outclk_3(clk_dq),
 	.locked(locked)
 );
 
@@ -102,6 +105,7 @@ wire rst = rst_q[1];
 
 wire [127:0] status;
 wire   [1:0] buttons;
+wire  [15:0] sdram_sz;  // 15: known; 1:0: none, 32, 64, 128 MB
 wire  [31:0] joystick_0;
 wire  [15:0] joystick_l_analog_0, joystick_r_analog_0;
 wire  [24:0] ps2_mouse;
@@ -147,6 +151,7 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(3), .WIDE(1)) hps_io
 	.video_rotated(1'b0),
 	.new_vmode(1'b0),
 	.RTC(rtc),
+	.sdram_sz(sdram_sz),
 
 	.joystick_0(joystick_0),
 	.joystick_l_analog_0(joystick_l_analog_0),
@@ -233,10 +238,12 @@ nds_system nds
 	.clk_sys_e(clk_sys_e),
 	.rst(rst),
 	.restart(status[0] | buttons[1]),
+	.big_sdram(sdram_sz[15] & sdram_sz[1]),
 
 	.set_toggle(status[2:1] == 2'd2),
 	.set_stack(status[2:1] == 2'd1),
 	.set_dual(status[2:1] == 2'd3),
+	.doubler(|status[6:4] || forced_scandoubler),
 	.set_sizes(status[15]),
 	.set_turn(status[17:16]),
 	.set_upright(status[27]),
@@ -331,7 +338,8 @@ assign SDRAM_nCAS = sd_cas_n;
 assign SDRAM_nWE  = sd_we_n;
 assign {SDRAM_DQMH, SDRAM_DQML} = sd_a[12:11];
 assign SDRAM_DQ   = sd_dq_oe ? sd_dq_o : 16'hZZZZ;
-always @(posedge clk_2x) sd_dq_i <= SDRAM_DQ;
+// Read data is taken 0.8 ns after clk_2x: the middle of the time it is there, on slow and fast boards alike.
+always @(posedge clk_dq) sd_dq_i <= SDRAM_DQ;
 
 // The chip's clock is ours upside down, so its edges fall in the middle of our signals.
 altddio_out #(
@@ -413,7 +421,8 @@ wire integer_scale = status[7] && int_w != 12'd0;
 assign VIDEO_ARX = integer_scale ? {1'b1, int_w} : |ar ? 13'(ar - 1'd1) : {3'd0, one_w};
 assign VIDEO_ARY = integer_scale ? {1'b1, int_h} : |ar ? 13'd0 : {3'd0, one_h};
 assign {VGA_F1, VGA_SCALER, VGA_DISABLE} = '0;
-assign {HDMI_FREEZE, HDMI_BLACKOUT, HDMI_BOB_DEINT} = '0;
+assign {HDMI_FREEZE, HDMI_BOB_DEINT} = '0;
+assign HDMI_BLACKOUT = 1'b1;  // three black frames when the picture's size changes, instead of a torn one
 assign AUDIO_S   = 1'b1;
 assign AUDIO_MIX = status[13:12];
 

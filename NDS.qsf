@@ -13,6 +13,26 @@ set_global_assignment -name PARTITION_NETLIST_TYPE SOURCE -section_id Top
 set_global_assignment -name PARTITION_FITTER_PRESERVATION_LEVEL PLACEMENT_AND_ROUTING -section_id Top
 set_global_assignment -name PARTITION_COLOR 16764057 -section_id Top
 
+# The SDRAM's read clock (clk_dq): its pins lie on two sides of the chip, which a regional clock doesn't reach
+set_instance_assignment -name GLOBAL_SIGNAL GLOBAL_CLOCK -to "emu:emu|pll:pll|pll_0002:pll_inst|altera_pll:altera_pll_i|outclk_wire[3]"
+# The registers behind the pins' own, each beside its pin: they have only 6.7 ns for the way
+set_location_assignment LAB_X40_Y3 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[0]"
+set_location_assignment LAB_X40_Y80 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[1]"
+set_location_assignment LAB_X31_Y79 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[2]"
+set_location_assignment LAB_X40_Y3 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[3]"
+set_location_assignment LAB_X60_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[4]"
+set_location_assignment LAB_X36_Y80 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[5]"
+set_location_assignment LAB_X62_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[6]"
+set_location_assignment LAB_X33_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[7]"
+set_location_assignment LAB_X83_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[8]"
+set_location_assignment LAB_X75_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[9]"
+set_location_assignment LAB_X9_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[10]"
+set_location_assignment LAB_X83_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[11]"
+set_location_assignment LAB_X60_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[12]"
+set_location_assignment LAB_X9_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[13]"
+set_location_assignment LAB_X27_Y2 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[14]"
+set_location_assignment LAB_X36_Y1 -to "emu:emu|nds_system:nds|nds_sdram:u_sdram|dq_q[15]"
+
 set_global_assignment -name LAST_QUARTUS_VERSION "17.0.2 Lite Edition"
 
 set_global_assignment -name GENERATE_RBF_FILE ON

@@ -15,8 +15,10 @@
 //          in bit 29, in word 3; and the list
 // A polygon that crosses the far plane leaves nothing unless POLYGON_ATTR bit 12 is set.
 //
-// A new vertex on the edge from a to b, with distances ea and eb: G = floor(2^24 * |eb| / |ea - eb|), and each word
-// is b + (a - b) * G / 2^24, rounded up. Its S of the axis is w or 0.
+// A new vertex on the edge from a to b, with distances ea and eb: G = |eb| / |ea - eb|, cut to 24 bits, and each word
+// is b + (a - b) * G, rounded up. Its S of the axis is w or 0. So G errs by less than one unit while |a - b| < 2^24.
+// If a sum of the polygon lies outside +-2^23, G has 31 bits: else two polygons with corners far off the screen,
+// that go along the same edge in opposite directions, could cut it a pixel apart.
 // A colour is a 9-bit number: green and blue end in four ones; red has a fraction, that of the light for toon and
 // highlight (POLYGON_ATTR mode 2), else 0 in a vertex as it was sent.
 //
@@ -64,14 +66,14 @@ module gpu3d_gxclip1 #(
 	mg,  // ... and mbo
 	output logic [31:0] mao,
 	mbo,
-	input  logic [55:0] acc,
+	input  logic [62:0] acc,
 	output logic        dr,    // the divider: reserve, take the quotient, load the divisor, then the dividend
 	dt,
 	dd,
 	ds,
 	output logic [31:0] dx,
 	input  logic        dbusy,
-	input  logic [24:0] dq
+	input  logic [31:0] dq
 );
 	// word codes
 	localparam logic [3:0] WW = 4'hA, WT = 4'hB;
@@ -110,6 +112,7 @@ module gpu3d_gxclip1 #(
 	wire  [1:0] comp = ax[2] ? 2'd2 : {1'b0, ax[1]};
 	wire  [2:0] ax_n = ax[2] ? {1'b0, ax[1:0]} : ax[1] ? {2'b00, ax[0]} : 3'd0;
 	logic ph, bx, cs2, fh;
+	logic far;  // a sum lies outside +-2^23 (of a box: also in a face before)
 
 	// The vertex list: two banks of {outside: upper, lower distance; group}. A strip's reused pair stays entries
 	// 0 and 1 of bank 0.
@@ -153,7 +156,7 @@ module gpu3d_gxclip1 #(
 	wire ev_e = ev == 2'd3 || ga[6:5] == gb[6:5];  // no more on this edge
 	wire keep = ev == 2'd0 && ga[6:5] == 2'd0 && !(cs2 && ix == 4'd2);
 
-	// The operation of this step. CUT, by cnt: 1 the divisor, 2 the dividend, 7-15 the words; a box has no 11-15
+	// The operation of this step. CUT, by cnt: 0 the divisor and the dividend, 7-15 the words; a box has no 11-15
 	logic [1:0] k;
 	logic [3:0] cnt;
 	wire  [3:0] cut_l = bx ? 4'd10 : 4'd15;
@@ -214,7 +217,7 @@ module gpu3d_gxclip1 #(
 	logic new_v, fin_v;  // the operation is one of CUT, of FINAL
 	logic b0, b1, s1, s0;
 	wire [31:0] base = {qb[31:12] & {20{b0}}, qb[11:8] & {4{b1}} | {4{s1}}, qb[7:0] & {8{b0}} | {8{s0}}};
-	wire        nz = acc[23:0] != 24'd0;
+	wire        nz = acc[30:0] != 31'd0;
 	wire own = new_v && t3 == {2'b11, comp};
 	logic       half;
 	logic [31:0] cwr;
@@ -224,11 +227,11 @@ module gpu3d_gxclip1 #(
 	assign mo  = ph && v1;
 	assign mg  = ph && (v1 && !new_v || cnt == 4'd8);
 	assign mao = d;
-	assign mbo = new_v ? {7'd0, dq} : {7'd0, t1 != 4'd3 || !fin_v, t1 == 4'd3 && fin_v, 23'd0};
+	assign mbo = new_v ? {dq[31:7], dq[6:0] & {7{far}}} : {t1 != 4'd3 || !fin_v, t1 == 4'd3 && fin_v, 30'd0};
 	assign dx  = d;
 	assign dr  = st == CUT && cnt == 4'd0;
-	assign dd  = ph && cnt == 4'd2;
-	assign ds  = ph && cnt == 4'd3;
+	assign dd  = ph && cnt == 4'd1;
+	assign ds  = !ph && cnt == 4'd2;
 	assign dt  = ph && cnt == 4'd8;
 
 	assign none = n == 4'd0 || fh;
@@ -309,7 +312,7 @@ module gpu3d_gxclip1 #(
 
 		// step 0
 		if (!ph) ra <= {2'b01, ga[4:0], ca};
-		rb <= {1'b1, gb[4:0], ph ? t2 : cb};
+		rb <= {1'b1, gb[4:0], ph && v2 ? t2 : cb};
 		if (ph) begin
 			v1  <= op;
 			v2  <= v1;
@@ -318,17 +321,22 @@ module gpu3d_gxclip1 #(
 			t2 <= t1;
 			t3  <= t2;
 			// +A +B: X + W, Z + W, 2W; -A +B: W - Y, w - S, the divisor (or reversed); a - b
-			ia  <= wm ? cnt == 4'd1 && !ev[1] : st == LOAD ? k == 2'd1 : !k[0];
-			ib  <= wm && (cnt != 4'd1 && cnt != 4'd2 || ev[1]);
-			qa_on <= {!(ru && st == LOAD && k == 2'd3), 1'b1, !col || red && (toon || cuta), !col} &
-				{4{!wm || cnt != 4'd2}};
+			ia  <= wm ? cnt == 4'd0 && !ev[1] : st == LOAD ? k == 2'd1 : !k[0];
+			ib  <= wm && (cnt != 4'd0 || ev[1]);
+			qa_on <= {!(ru && st == LOAD && k == 2'd3), 1'b1, !col || red && (toon || cuta), !col};
 			qb_on <= {!(ru && st == LOAD), 1'b1, !col || red && (toon || cutb), !col} & {4{st != FINAL || !k[0]}};
 			new_v  <= wm || new_v && !quiet;
 			fin_v  <= st == FINAL || fin_v && !quiet;
+		end else if (cnt == 4'd1) begin
+			// the dividend, +-B, right behind the divisor
+			ia    <= 1'b0;
+			ib    <= ev[1];
+			qa_on <= 4'd0;
 		end
 
 		// step 1
-		if (!ph) d <= u[31:0];
+		if (!ph || cnt == 4'd1) d <= u[31:0];
+		if (!ph && v1 && !new_v && t1[3] && t1 != WT && u[32:23] != {10{u[32]}}) far <= 1'b1;
 
 		// step 3
 		if (!ph) begin
@@ -347,9 +355,9 @@ module gpu3d_gxclip1 #(
 			half <= 1'b0;
 		end else if (ph && v3) begin
 			cwa <= {2'b01, gd, t3};
-			if (!own) cwr <= base + acc[55:24] + 32'(nz && !fin_v);
+			if (!own) cwr <= base + acc[62:31] + 32'(nz && !fin_v);
 			else if (!up) cwr <= 32'd0;
-			half <= fin_v && t3 == 4'd3 && acc[23];
+			half <= fin_v && t3 == 4'd3 && acc[30];
 		end
 
 		if (ph) gd <= g1;
@@ -378,6 +386,7 @@ module gpu3d_gxclip1 #(
 				pool  <= box ? 5'd16 : 5'd8;
 				pfull <= 1'b0;
 				ovf   <= 1'b0;
+				if (!box || bx_f == 3'd0) far <= 1'b0;
 				fh    <= box && (bx_out || bx_gone);
 				lw    <= 1'b1;
 				lwb   <= 1'b0;

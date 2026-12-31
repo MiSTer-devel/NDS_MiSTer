@@ -3,7 +3,9 @@
 //
 // Files:
 //   index 0x00  ARM9 BIOS, 4 KiB (boot0.rom)      loaded word by word through ioctl_*
-//   index 0x40  ARM7 BIOS, 16 KiB (boot1.rom)    the same; boot2.rom and boot3.rom are not ours
+//   index 0x40  ARM7 BIOS, 16 KiB (boot1.rom)    the same; boot3.rom is not ours
+//   index 0x80  the system font for DSi games (boot2.rom), up to 1 MiB, the same way into DDR3. Other cores have
+//               another file of this name; the DSi games' ARM7 program looks whether it is a font
 //   index 1     game; Main writes it straight into DDR3 at 0x22800000, or sends one that is too long for that
 //   index 5     GBA game for the second slot, likewise at 0x3E000000
 //   image 0     the game's save, mounted by Main with the game
@@ -24,11 +26,13 @@ module nds_system #(
 	input  logic        clk_sys_e,
 	input  logic        rst,          // framework reset, or the clocks are not ready
 	input  logic        restart,      // menu: reset the DS
+	input  logic        big_sdram,    // the SDRAM module has 64 MB or more
 	// menu
 	input  logic        set_toggle,
 	input  logic        set_stack,    // stacked, else side by side
 	input  logic        set_sizes,    // a large and a small screen
 	input  logic        set_dual,     // one screen on HDMI, the other on the analog output
+	input  logic        doubler,      // the framework's line doubler is on
 	input  logic [ 1:0] set_turn,     // the screens turned: 1 left, 2 right
 	input  logic        set_upright,  // but not D-pad and cursor
 	input  logic [ 6:0] set_gap,      // pixels between them
@@ -112,7 +116,7 @@ module nds_system #(
 	output logic        rumble,       // the Rumble Pak shakes
 	// tell the player: 1 no BIOS files, 2 no firmware for the DS's menu, 3 state restored, 4 slot empty,
 	// 5 no save state possible now, 6 game too large, 7 GBA games do not run, 8 encrypted game without
-	// the DS's own ARM7 BIOS
+	// the DS's own ARM7 BIOS, 9 a DSi game needs more SDRAM, 10 this one the font
 	output logic [ 3:0] notice
 );
 	// ---- settings for a DS without a firmware file, or with a blank one
@@ -147,6 +151,9 @@ module nds_system #(
 	localparam logic [31:0] ROOM = 32'd472 << 20, ROOM_GBA = 32'd440 << 20;
 	logic        ld_on;  // the game came that way
 	logic        ld_req;  // a word is on its way to DDR3
+	logic        ld_font;  // ... of the DSi games' font
+	logic        have_font;
+	logic [19:2] font_a;
 	logic        ld_half;  // of the next word
 	logic [28:2] ld_n;  // words stored
 	logic [31:0] ld_d;
@@ -179,7 +186,14 @@ module nds_system #(
 		// ---- a game over the link
 		if (ld_req && cr_ack) begin
 			ld_req <= 1'b0;
-			ld_n   <= ld_n + 27'd1;
+			if (!ld_font) ld_n <= ld_n + 27'd1;
+		end
+		if (ioctl_wr && ioctl_index == 8'h80 && ioctl_addr[26:20] == 7'd0 && ioctl_addr[1]) begin
+			if (ioctl_addr[19:2] == 18'd0) have_font <= dl_word == 32'hFFFF_0100;  // (sw/dsifont)
+			ld_req  <= 1'b1;
+			ld_font <= 1'b1;
+			ld_d    <= dl_word;
+			font_a  <= ioctl_addr[19:2];
 		end
 		if (ioctl_download && !dl_q && ioctl_index[5:0] == 6'd1) begin
 			{ld_on, ld_half, too_big} <= 3'd0;
@@ -190,6 +204,7 @@ module nds_system #(
 			ld_half <= !ld_half;
 			if (ld_half && !ld_full) begin
 				ld_req <= 1'b1;
+				ld_font <= 1'b0;
 				ld_d   <= dl_word;
 				if (ld_n == 27'h20) begin
 					too_big <= dl_word > ROOM;
@@ -212,6 +227,7 @@ module nds_system #(
 		if (rst) begin
 			{have_bios, got_bios}    <= 4'd0;
 			gba_have                 <= 1'b0;
+			have_font                <= 1'b0;
 			ld_req                   <= 1'b0;
 			{df_go, df_have, df_req} <= 3'd0;
 		end
@@ -243,7 +259,7 @@ module nds_system #(
 		// the DS writes save memory a word at a time on its video memory port
 		.save_mark (vm_req && vm_we && sd_vm_ack && vm_addr[20]),
 		.gba_mark  (vm_req && vm_we && sd_vm_ack && vm_addr[20:17] == 4'b0110),
-		.save_fill (sv_fill),
+		.save_fill (sv_fill && !sv_dsi),  // (sv_fill keeps its last value while the ARM7's window writes)
 		.save_block(vm_addr[19:9]),
 		.fw_mark   (sr_req && sr_fw && sr_we && fw_ack || df_req && dd_im_ack),
 		.fw_block  (df_req ? df_at[15:7] : sr_addr[17:9]),
@@ -283,23 +299,32 @@ module nds_system #(
 		B_RUN
 	} boot_t;
 	boot_t       bs;
+	logic        sv_dsi;
 	logic        ds_rst, ds_go, pwr_off, gba_start, no_key;
 	logic        cr_gba;  // the last read was for the GBA slot
+	logic        cr_none;  // ... for the font, and there is none
 	logic        gba_on, rum_tick;
-	logic [ 3:0] hw;  // header line at 0x10, 0x90 or 0x00, and its word
+	logic        dsi_game;  // a DSi's download game: the title ID's upper half at 0x234
+	logic        dsi_no;  // it can't run
+	logic [31:0] dsi_save;  // bytes it wants for saves: 0x238 and 0x23C, its two volumes
+	logic [ 3:0] hw;  // header line at 0x10, 0x90, 0x00 or 0x230, and its word
 	logic [31:0] rom_size, rom_end;
 	logic [26:0] file_size;  // Main tells it as the address, without its upper bits; 0: not told
 	logic        hd_req;
 	logic        cr_ack, cr_rvalid;
 	logic [31:0] cr_rdata;
 	logic        menu_q, moved;
-	wire         use_menu = set_menu && fw_menu && &own_bios;
+	wire         dsi_runs = dsi_game && big_sdram;
+	// the smallest chip of 64 KiB and up that holds its volumes: the part behind a loaded save is blanked, and saved
+	wire  [ 2:0] dsi_chip = dsi_save > 32'h8_0000 ? 3'd7 : dsi_save > 32'h4_0000 ? 3'd6 : dsi_save > 32'h2_0000 ? 3'd5 :
+		dsi_save > 32'h1_0000 ? 3'd4 : 3'd3;
+	wire         use_menu = set_menu && fw_menu && &own_bios && !dsi_runs;  // (a DS's menu can't start those)
 	wire         df_start = bs == B_WAIT && have[3] && !use_menu && !have[2] && !im_loading && !df_go && !df_have;
 	always_ff @(posedge clk) begin
-		if (game_dl) new_game <= 1'b1;
+		if (game_dl) {new_game, dsi_no} <= 2'b10;
 		if (ioctl_download && ioctl_index[5:0] == 6'd1) file_size <= ioctl_addr;
 		menu_q <= set_menu;
-		if (cr_ack) cr_gba <= ds_cr_addr[29];
+		if (cr_ack) {cr_gba, cr_none} <= {ds_cr_addr[29], &ds_cr_addr[30:29] && !have_font};
 		ds_rst <= bs != B_RUN;
 		case (bs)
 			B_WAIT:
@@ -328,7 +353,7 @@ module nds_system #(
 				end
 				if (hw == 4'd5) nand_base <= rom_size[27] && cr_rdata[31:16] >= 16'h350 && cr_rdata[31:16] < 16'h3D0 ? cr_rdata[25:16] : 10'd0;
 				if (hw == 4'd8 + 4'd3 && rom_size[27] && cr_rdata == "JBXU") nand_base <= 10'h390;
-				if (hw[1:0] == 2'd3 && !hw[3]) begin
+				if (hw[1:0] == 2'd3 && hw[3:2] != 2'd3) begin
 					hd_req <= 1'b1;
 					bs     <= B_HEAD;
 				end
@@ -336,7 +361,13 @@ module nds_system #(
 					flash8 <= 1'b0;
 					if (cr_rdata == "EAAV" || cr_rdata == "VAAV" || cr_rdata == "JAAV" || cr_rdata == "KAAV")
 						{flash8, nand_base} <= {1'b1, 10'h390};
-					have_game  <= rom_size != 32'd0;
+				end
+				if (hw == 4'd13) dsi_game <= cr_rdata == 32'h0003_0004;
+				if (hw == 4'd14) dsi_save <= cr_rdata;
+				if (hw == 4'd15) begin
+					dsi_save   <= dsi_save + cr_rdata;
+					dsi_no     <= dsi_game && !big_sdram;
+					have_game  <= rom_size != 32'd0 && !(dsi_game && !big_sdram);
 					new_game <= 1'b0;
 					bs       <= B_WAIT;
 				end
@@ -359,11 +390,14 @@ module nds_system #(
 			rom_size <= 32'd0;
 			nand_base <= 10'd0;
 			flash8 <= 1'b0;
+			dsi_game <= 1'b0;
+			dsi_no <= 1'b0;
 		end
 	end
 
 	logic [2:0] st_note;
-	logic       big_q;
+	logic       big_q, dsi_q;
+	logic       font_no, font_q;  // a DSi game opens the font, and there is none
 	logic       ask;  // whether the DS's menu has its files. A saved setting comes before them, so wait for a pause
 	logic [ASK-1:0] ask_n;
 	// ---- why the DS does not start
@@ -372,6 +406,11 @@ module nds_system #(
 		big_q  <= too_big;
 		if (too_big && !big_q) notice <= 4'd6;
 		else if (ask && &ask_n && set_menu) notice <= own_bios != 2'b11 ? 4'd1 : !fw_menu ? 4'd2 : 4'd0;
+		dsi_q <= dsi_no;
+		if (dsi_no && !dsi_q) notice <= 4'd9;
+		font_no <= !ds_rst && (font_no || cr_ack && !hd_req && &ds_cr_addr[30:29] && !have_font);
+		font_q  <= font_no;
+		if (font_no && !font_q) notice <= 4'd10;
 		if (gba_start && !ds_rst) notice <= 4'd7;
 		if (no_key && !own_bios[1]) notice <= 4'd8;
 		ask_n <= ask_n + 1'd1;
@@ -410,6 +449,7 @@ module nds_system #(
 		.ds_go,
 		.frame,
 		.toggle  (toggle || dual),
+		.even    (doubler),
 		.lower   (lower ^ dual),
 		.cur_on  (cur_on && !ds_rst),
 		.cur_down(pen),
@@ -500,11 +540,11 @@ module nds_system #(
 	logic [ 3:0] dd_ss_be;
 	logic [31:0] dd_ss_wdata, dd_ss_rdata;
 	logic        hi_req, hi_we, hi_sel;
-	logic [20:2] hi_addr;
+	logic [21:2] hi_addr;
 	logic [ 3:0] hi_be;
 	logic [31:0] hi_wdata;
 	logic        mr_req, mr_we, mr_ack, mr_n8, mr_n16, mr_w4, mr_wnext, mr_rvalid;
-	logic [22:2] mr_addr;
+	logic [24:2] mr_addr;
 	logic [ 3:0] mr_be, vm_be, fr_be, sr_be;
 	logic        wl_req, wl_we, wl_ack;
 	logic [15:2] wl_addr;
@@ -518,7 +558,7 @@ module nds_system #(
 	logic        rg_wreq, rg_wack, rg_rreq, rg_rack, rg_rvalid, rg_wdrained, rg_hurry;
 	logic [20:2] vm_addr;
 	logic        fr_req, fr_we, fr_done, fr_last, fr_burst;
-	logic [17:2] fr_addr;
+	logic [19:2] fr_addr;
 	logic        sr_req, sr_we, sr_ack, ds_cr_req, ds_cr_we;
 	logic [ 3:2] ds_cr_word;
 	logic [31:0] ds_cr_wdata;
@@ -590,13 +630,15 @@ module nds_system #(
 		.rom_size   (have[3] ? rom_size : 32'd0),
 		.rom_end    (have[3] ? rom_end : 32'd0),
 		.fw_half,
+		.dsi_game   (dsi_runs),
 		.mem_dirty  (MEM_DIRTY),
 		// a save's size names its chip, for games the boot program does not know
-		.save_info  ({4'd0, sv_kind != 3'd0, sv_kind}),
+		.save_info  (dsi_runs ? {1'b1, dsi_chip, 4'd0} : {4'd0, sv_kind != 3'd0, sv_kind}),
 		.sv_loaded  (save_size),
 		.sv_new,
 		.sv_wr      (),
 		.sv_fill,
+		.sv_dsi,
 		.gba_on,
 		.gba_wr     (),
 		.rumble     (rum_tick),
@@ -713,7 +755,7 @@ module nds_system #(
 		.cr_wdata   (ds_cr_wdata),
 		.cr_ack     (cr_ack && !hd_req),
 		.cr_rvalid  (cr_rvalid),
-		.cr_rdata   (have_game || cr_gba ? cr_rdata : 32'hFFFF_FFFF),  // DDR3 may still hold an earlier game
+		.cr_rdata   ((have_game || cr_gba) && !cr_none ? cr_rdata : 32'hFFFF_FFFF),  // DDR3 may still hold an earlier game
 		.px_valid,
 		.px_eng,
 		.px_line,
@@ -747,7 +789,7 @@ module nds_system #(
 	nds_states u_states (
 		.clk,
 		.rst      (ds_rst),
-		.run      (bs == B_RUN && have_game),
+		.run      (bs == B_RUN && have_game && !dsi_runs),  // (not a DSi's memories)
 		.save     (ss_save),
 		.load     (ss_restore),
 		.slot     (ss_slot),
@@ -832,7 +874,7 @@ module nds_system #(
 		.im_req  (hi_sel || sv_req),
 		.im_now  (hi_sel),
 		.im_we   (hi_sel ? hi_we : im_we),
-		.im_addr (hi_sel ? hi_addr : im_addr[20:2]),
+		.im_addr (hi_sel ? hi_addr : {1'b0, im_addr[20:2]}),
 		.im_be   (hi_sel ? hi_be : 4'hF),
 		.im_wdata(hi_sel ? hi_wdata : im_wdata),
 		.im_ack  (sd_im_ack),
@@ -906,8 +948,9 @@ module nds_system #(
 		.rg_rdata,
 		.cr_req   (hd_req || ld_req || (ds_cr_req && !ds_rst)),
 		.cr_we    (ld_req || (ds_cr_we && !hd_req)),
-		.cr_addr  (ld_req ? {2'b00, ld_n[28:4]} : hd_req ? {hw[2], 2'b00, !hw[3]} : ds_cr_addr[30:4]),
-		.cr_word  (ld_req ? ld_n[3:2] : ds_cr_word),
+		.cr_addr  (ld_req ? (ld_font ? {11'b110_0000_0000, font_a[19:4]} : {2'b00, ld_n[28:4]}) :
+				   hd_req ? (&hw[3:2] ? 27'h23 : {hw[2], 2'b00, !hw[3]}) : ds_cr_addr[30:4]),
+		.cr_word  (ld_req ? (ld_font ? font_a[3:2] : ld_n[3:2]) : ds_cr_word),
 		.cr_wdata (ld_req ? ld_d : ds_cr_wdata),
 		.cr_ack,
 		.cr_rvalid,

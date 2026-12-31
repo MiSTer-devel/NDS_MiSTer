@@ -11,11 +11,12 @@
 // its words, e1 gets its row ready. With -7 timing at 7.46 ns: ACTIVE to READ/WRITE 3 clocks, PRECHARGE to
 // ACTIVE 3 (4 here), ACTIVE to PRECHARGE 6, refresh 9.
 //
-// MiSTer's boards wire the byte masks to A11 and A12. A row opened while data moves must have these bits 0,
-// which leaves 2,048 rows of 1 KiB in each of four banks, 8 MiB:
+// MiSTer's boards wire the byte masks to A11 and A12. A row whose number has one of these bits is only opened in
+// a clock that moves no word. The first 2,048 rows of 1 KiB in each bank have none, so a DS's memories are there:
 //
-//   banks 0, 1   main RAM, 4 MiB
+//   banks 0, 1   rows 0-2047 main RAM, 4 MiB; all 8,192 rows a DSi's, 16 MiB
 //   banks 2, 3   rows 0-1023 polygon store, 2 MiB; rows 1024-2047 video, WiFi and save memory, 2 MiB
+//                rows 3072-4095 the DSi games' extra memory and programs, 2 MiB (nds_wram)
 //
 // Neighbouring rows of a memory are in its two banks in turn, so a run of words never waits for a row.
 module nds_sdram #(
@@ -30,7 +31,7 @@ module nds_sdram #(
 	// main RAM and polygon store: nds_top's mr_*
 	input  logic        mr_req,
 	input  logic        mr_we,
-	input  logic [22:2] mr_addr,
+	input  logic [24:2] mr_addr,   // 22: polygon store; 24:23: which 4 MiB of a DSi's main RAM
 	input  logic [ 3:0] mr_be,
 	input  logic [31:0] mr_wdata,
 	input  logic        mr_n8,
@@ -65,7 +66,7 @@ module nds_sdram #(
 	input  logic        im_req,
 	input  logic        im_now,
 	input  logic        im_we,
-	input  logic [20:2] im_addr,
+	input  logic [21:2] im_addr,   // 21: the DSi games' 2 MiB behind it
 	input  logic [ 3:0] im_be,
 	input  logic [31:0] im_wdata,
 	output logic        im_ack,
@@ -96,7 +97,7 @@ module nds_sdram #(
 		client_t     who;
 		logic        we;
 		logic [1:0]  bank;
-		logic [10:0] row;
+		logic [12:0] row;
 		logic [7:0]  col;   // the next word in the row
 		logic        lin;   // a run of 16: the address counts to 16, else it wraps in 8
 		logic [3:0]  left;  // words after this one
@@ -106,11 +107,11 @@ module nds_sdram #(
 	req_t e0, e1;
 	logic [31:0] wd0, wd1;  // single writes' words
 
-	function automatic logic [12:0] place_main(input logic [22:2] a);  // {bank, row}
-		place_main = a[22] ? {1'b1, a[10], 1'b0, a[20:11]} : {1'b0, a[10], a[21:11]};
+	function automatic logic [14:0] place_main(input logic [24:2] a);  // {bank, row}
+		place_main = a[22] ? {1'b1, a[10], 3'b000, a[20:11]} : {1'b0, a[10], a[24:23], a[21:11]};
 	endfunction
-	function automatic logic [12:0] place_video(input logic [20:2] a);
-		place_video = {1'b1, a[10], 1'b1, a[20:11]};
+	function automatic logic [14:0] place_video(input logic [21:2] a);
+		place_video = {1'b1, a[10], 1'b0, a[21], 1'b1, a[20:11]};
 	endfunction
 	function automatic logic [7:0] step(input logic [7:0] c, input logic lin);
 		logic [3:0] n;
@@ -141,7 +142,7 @@ module nds_sdram #(
 		.raddr(q_rp[QA-1:0]),
 		.rdata({q_he, q_a, q_d})
 	);
-	wire [12:0] q_place = place_video(q_a);
+	wire [14:0] q_place = place_video({1'b0, q_a});
 	assign cw_fill = 9'(q_n);
 	always_ff @(posedge clk) begin
 		if (q_push) q_wp <= q_wp + 1'd1;
@@ -192,7 +193,7 @@ module nds_sdram #(
 		end
 		case (nx.who)
 			C_VM: begin
-				{nx.bank, nx.row} = place_video(vm_addr);
+				{nx.bank, nx.row} = place_video({1'b0, vm_addr});
 				nx.we             = vm_we;
 				nx.col            = vm_addr[9:2] & (vm_blk ? (vm_half ? 8'hFC : 8'hF8) : 8'hFF);
 				nx.left           = !vm_blk ? 4'd0 : vm_half ? 4'd3 : 4'd7;
@@ -234,7 +235,7 @@ module nds_sdram #(
 	// ---------------------------------------------------------------- banks
 	// (A row closes only after a request used it, which is later than ACTIVE to PRECHARGE needs.)
 	logic [ 3:0] open;
-	logic [10:0] row                                                                                  [4];
+	logic [12:0] row                                                                                  [4];
 	logic [ 3:0] act_wait;  // PRECHARGE was in the clock before
 	logic [ 3:0] cas_wait;  // ACTIVE was in the clock before
 	logic [ 1:0] wr_wait;  // the bus still carries read data
@@ -256,11 +257,12 @@ module nds_sdram #(
 	wire b_free = !(cas && mask[3:2] != 2'b00);
 	wire p1 = !(e0.v && !e0_row);  // e0 has its row
 	wire [1:0] b_bank = p1 ? e1.bank : e0.bank;
-	wire [10:0] b_row = p1 ? e1.row : e0.row;
+	wire [12:0] b_row = p1 ? e1.row : e0.row;
 	wire b_want = b_free && (!p1 || (e1.v && !(e0.v && e1.bank == e0.bank))) &&
 		!(open[b_bank] && row[b_bank] == b_row);
 	wire b_pre = b_want && open[b_bank];
-	wire b_act = b_want && !open[b_bank] && !act_wait[b_bank];
+	// (a row number with a mask bit would blank half of the word that slot A moves)
+	wire b_act = b_want && !open[b_bank] && !act_wait[b_bank] && !(cas && b_row[12:11] != 2'b00);
 
 	logic [2:0] a_cmd = NOP, b_cmd = NOP;
 	logic [12:0] a_a, b_a;
@@ -275,7 +277,7 @@ module nds_sdram #(
 		a_a      <= {cas ? mask[1:0] : 2'b00, 2'b00, cas_col, 1'b0};
 		a_ba     <= e0.bank;
 		b_cmd    <= b_pre ? PRE : b_act ? ACT : NOP;
-		b_a      <= b_act ? {2'b00, b_row} : {cas ? mask[3:2] : 2'b00, 11'd0};
+		b_a      <= b_act ? b_row : {cas ? mask[3:2] : 2'b00, 11'd0};
 		b_ba     <= b_bank;
 		w_d      <= cas_d;
 		w_oe     <= cas && e0.we;

@@ -23,12 +23,14 @@ module nds_top #(
 	input  logic [31:0] rom_size,   // bytes of the game card's chip, a power of two
 	input  logic [31:0] rom_end,    // ... of the game's file in it
 	input  logic        fw_half,    // the firmware image is 128 KiB, mirrored over the 256 KiB flash
+	input  logic        dsi_game,   // the card is a DSi's download game, and the memories for one are there
 	input  logic        mem_dirty,  // main RAM and VRAM power up random: the boot program clears them
 	input  logic [ 7:0] save_info,  // {tables valid, type, save file size valid, type}
 	input  logic [20:0] sv_loaded,  // bytes of the save file already in save memory
 	input  logic        sv_new,     // one clock, in reset: another game's save memory
 	output logic        sv_wr,      // one clock per word written to save memory
 	output logic        sv_fill,    // the card is filling a blank chip
+	output logic        sv_dsi,     // the save memory's request on vm_* is a DSi game's: any write is a save
 	output logic [ 2:0] save_type,  // 0 none, 1-4 EEPROM, 5-7 FLASH (nds_cart)
 	input  logic [26:17] nand_base, // the card is NAND flash (nds_nand): where its save starts; 0: it is not
 	// The card's save chip is 8 MiB of FLASH. Its memory is outside, filled before the start: a word, held until
@@ -81,8 +83,8 @@ module nds_top #(
 	input  logic [31:0] rtc_date,   // BCD 0xYYYYMMDD
 	input  logic [31:0] rtc_time,   // BCD 0x00HHMMSS
 	input  logic [31:0] rtc_since,  // seconds that have passed since then
-	// Main RAM (4 MiB) and, from 0x400000 (mr_addr[22]), the 3D engine's polygon store. mr_addr is a word
-	// address. One request at a time (nds_mr_arb): it ends with mr_ack for a write, with its last word for a
+	// Main RAM (4 MiB; for a DSi's game 16, its address bits 23:22 on mr_addr[24:23]) and, with mr_addr[22], the
+	// 3D engine's polygon store. mr_addr is a word address. One request at a time (nds_mr_arb): it ends with mr_ack for a write, with its last word for a
 	// read.
 	// - read: after mr_ack the words come on mr_rvalid: 4 from the aligned 16 bytes; with mr_n8, 8 of the
 	//   32-byte line, starting at mr_addr and wrapping (ARM9 line fills are critical word first); with mr_n16
@@ -93,7 +95,7 @@ module nds_top #(
 	//   with the words. mr_ack with the last or later
 	output logic        mr_req,
 	output logic        mr_we,
-	output logic [22:2] mr_addr,
+	output logic [24:2] mr_addr,
 	output logic [ 3:0] mr_be,
 	output logic [31:0] mr_wdata,
 	input  logic        mr_ack,
@@ -160,13 +162,14 @@ module nds_top #(
 	input  logic        vm_rvalid,
 	input  logic [31:0] vm_rdata,
 	// External SRAM, 256 KiB (nds_fr_arb): shared WRAM, ARM7 WRAM, both BIOSes, the boot ROM and the save
-	// state's copy of write-only registers. fr_req is held until fr_done (read data with it); the next access
+	// state's copy of write-only registers. For a DSi's game two parts more: 0x40000 what its start needs
+	// (sw/boot/dsi.c), 0x80000 512 KiB of extra work RAM. fr_req is held until fr_done (read data with it); the next access
 	// may follow. fr_burst (reads): 4 words from fr_addr, wrapping in the aligned 16 bytes, one fr_done each,
 	// fr_last with the fourth. fr_last is 1 for any single access.
 	output logic        fr_req,
 	output logic        fr_pre,  // a client owns the SRAM; set whenever fr_req is, maybe earlier
 	output logic        fr_we,
-	output logic [17:2] fr_addr,
+	output logic [19:2] fr_addr,
 	output logic [ 3:0] fr_be,
 	output logic [31:0] fr_wdata,
 	input  logic        fr_done,
@@ -187,7 +190,8 @@ module nds_top #(
 	output wire  [ 3:0] sr_be,
 	// Card ROM: cr_addr is a 16-byte block. cr_req is held until cr_ack, then 4 words on cr_rvalid. With
 	// bit 29 set it is the GBA game's ROM, at cr_addr[24:4]; with bit 30 a NAND card's save, at cr_addr[23:4].
-	// Only that is written: one word, cr_word in the block, done with cr_ack.
+	// Only that is written: one word, cr_word in the block, done with cr_ack. With both bits set it is the DSi
+	// games' font, 1 MiB.
 	output logic        cr_req,
 	output logic        cr_we,
 	output logic [31:4] cr_addr,
@@ -315,7 +319,7 @@ module nds_top #(
 	logic       rtc_add, rtc_adding;
 
 	logic gb_req, gb_ack;
-	logic [25:0] gb_addr;
+	logic [27:0] gb_addr;
 	logic [31:0] gb_rdata;
 
 	logic [1:0] wramcnt;
@@ -332,13 +336,15 @@ module nds_top #(
 	logic [ 6:0] ss_gxpage;
 	logic        ss_lid;
 	logic [31:0] bootctl;
+	wire         dsi = bootctl[9];  // a DSi's game runs
 	logic        post9;  // the ARM9's POSTFLG
 	logic        bios_lock;
 	logic        cart_k1;  // the card is still in its KEY1 start-up
-	logic        nand_save;  // a NAND card is on its save's side, which no save state keeps
+	logic        nand_save;  // a NAND card is on its save's side, which no save state keeps (nor a DSi's memories)
 
 	logic x7_req, x7_we, x7_done, x7_stores, x7_burst, fx_req, fx_we, fx_done, fr_inv;
-	logic [17:2] x7_addr, fx_addr, fr_inv_a;
+	logic [17:2] x7_addr, fr_inv_a;
+	logic [19:2] fx_addr;
 	logic [3:0] x7_be, fx_be;
 	logic [31:0] x7_wdata, fx_wdata;
 	nds_fr_arb u_frarb (
@@ -400,6 +406,7 @@ module nds_top #(
 	logic asleep;
 	always_ff @(posedge clk) asleep <= !rst && ss_rd[2] && !wake7 && !ss_lid && !ss_rd[4] && !ss_rd[3] && ss_rd[1:0] == 2'd0;
 	cpu_domain u_cpud (
+		.dsi,
 		.clk,
 		.clk_2x,
 		.clk_sys_e,
@@ -481,7 +488,7 @@ module nds_top #(
 	logic g3_n8, g3_w4, g3_wnext;
 	logic fm_n8, fm_wnext;
 
-	logic [21:2] fm_addr;
+	logic [23:2] fm_addr;
 	wire         fm_w4;  // 4-word block write
 	wire         fm_n16;  // 64-byte read-ahead for DMA
 	wire  [ 1:0] dm_ln;
@@ -546,9 +553,9 @@ module nds_top #(
 		.rd_bits(ss_rd),
 		.vbl    (line_start && vcount == 9'd192),
 		.wake7,
-		.k1     (cart_k1 || nand_save),
+		.k1     (cart_k1 || nand_save || dsi),
 		.off    (rs_pend),
-		.svw    (ss_svw || nand_save),
+		.svw    (ss_svw || nand_save || dsi),
 		.rn     (ss_rn),
 		.other  (ss_other),
 		.tsv    (ss_tsv),
@@ -580,6 +587,7 @@ module nds_top #(
 	nds_fabric u_fab (
 		.clk,
 		.rst,
+		.dsi,
 		.wramcnt,
 		.dm_req,
 		.dm_we,
@@ -714,6 +722,8 @@ module nds_top #(
 	logic irq_key9, irq_key7, pen_down;
 	logic [1:0] pow2d;  // POWCNT1 bits 9 and 1, for nds_disp
 	logic gx_req, gx_ack, gx_ovf, gx_udf, gx_irq, gx_dma_low;
+	logic dsi_req, dsi_ack;
+	logic [31:0] dsi_rdata;
 	logic wf_req, wf_ack, wf_irq;
 	logic [31:0] wf_rdata;
 	logic [31:0] gx_rdata;
@@ -775,6 +785,9 @@ module nds_top #(
 		.tsc_ky,
 		.tsc_ox,
 		.tsc_oy,
+		.dsi_req,
+		.dsi_ack,
+		.dsi_rdata,
 		.wf_req,
 		.wf_ack,
 		.wf_rdata,
@@ -783,6 +796,7 @@ module nds_top #(
 		.ss_rd,
 		.lid_closed (lid || ss_lid),
 		.mem_dirty,
+		.dsi_game,
 		.fw_boot,
 		.save_info,
 		.rtc_valid,
@@ -1277,6 +1291,7 @@ module nds_top #(
 		.clk,
 		.rst,
 		.tick,
+		.dsi,
 		.gba_on,
 		.tm      (exmem_tm),
 		.rumble,
@@ -1307,6 +1322,7 @@ module nds_top #(
 		.s_req   (sv_req),
 		.s_we    (sv_we),
 		.s_gba   (sv_gba),
+		.s_dsi   (sv_dsi),
 		.s_addr  (sv_addr),
 		.s_be    (sv_be),
 		.s_wdata (sv_wdata),
@@ -1492,10 +1508,35 @@ module nds_top #(
 		irq_vbl[1] && !asleep
 	};
 
+	// a DSi's registers. Its new DMA channels are set up through the ARM7's DMA registers
+	logic        ns_on, ns_req;
+	logic [11:2] ns_addr;
+	logic [31:0] ns_wdata;
+	logic [ 3:0] ndma_en;
+	nds_dsi u_dsi (
+		.clk,
+		.rst,
+		.boot   (bootctl[0]),
+		.req    (dsi_req),
+		.we     (io_we),
+		.be     (io_be),
+		.addr   (io_addr[8:2]),
+		.wdata  (io_wdata),
+		.ack    (dsi_ack),
+		.rdata  (dsi_rdata),
+		.s_on   (ns_on),
+		.s_req  (ns_req),
+		.s_addr (ns_addr),
+		.s_wdata(ns_wdata),
+		.en     (ndma_en)
+	);
+
 	nds_sys u_sys (
 		.clk,
 		.rst,
 		.tick,
+		.dsi,
+		.ndma_en,
 		.asleep,
 		.f1024     (sys_f1024),
 		.mx_sel    (mrx_sel),
@@ -1504,14 +1545,14 @@ module nds_top #(
 		.mx_be     (mrx_be),
 		.mx_mk     (mrx_mk),
 		.mx_or     (mrx_or),
-		.io_req    (sys_req),
+		.io_req    (sys_req || ns_req),
 		.sys_rd,
 		.io_tmr,
-		.io_cpu,
+		.io_cpu    (io_cpu || ns_on),
 		.io_we,
 		.io_be,
-		.io_addr   (io_addr[20:2]),
-		.io_wdata,
+		.io_addr   (ns_on ? {9'd0, ns_addr} : io_addr[20:2]),
+		.io_wdata  (ns_on ? ns_wdata : io_wdata),
 		.io_rdata  (sys_rdata),
 		.dma_trig9 ({1'b0, 1'b0, cart_drq && !exmem_o7, {dma_mm, dma_dst, dma_hbl, dma_vbl} & {4{!asleep}}}),
 		.dma_gx_low(gx_dma_low),

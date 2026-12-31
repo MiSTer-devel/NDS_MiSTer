@@ -18,11 +18,14 @@
 // DS has done the transfer by then, so if the ARM9 writes the CNT of a waiting channel, it halts until the
 // transfer is over, which still goes by the old CNT (`old_*`). The same for either CPU's write that meets
 // a start before the loader has read CNT.
+// With `dsi` the ARM7's four channels are the ARM9's too: its new DMA channels (nds_dsi). They have the ARM9's
+// range of counts, start at once or with the GX FIFO, and stall the ARM9.
 // Addresses are 28 bits. CNT takes halfword and word writes only; byte writes are ignored, and
 // nds_sys applies the same rule to its copy.
 module sys_dma (
 	input  logic        clk,
 	input  logic        rst,
+	input  logic        dsi,
 	input  logic        cnt_we,  // a 16 or 32-bit CNT write
 	input  logic        cpu,
 	input  logic  [1:0] ch,
@@ -99,7 +102,7 @@ module sys_dma (
 	logic [ 7:0] trg;  // the start event of each channel's mode
 	always_comb
 		for (int i = 0; i < 8; i++)
-		trg[i] = i >= 4 ? mode[i][1:0] != 2'd0 && trig7[mode[i][1:0]] :
+		trg[i] = i >= 4 && dsi ? mode[i] == 3'd7 && gx_low : i >= 4 ? mode[i][1:0] != 2'd0 && trig7[mode[i][1:0]] :
 			mode[i] == 3'd7 ? gx_low : mode[i] != 3'd0 && trig9[mode[i]];
 	wire  fresh = run[k] && !rdy[k] && (lk != k || lst == L_IDLE || lst == L_CNT);
 	wire  hit = cnt_we && en[k] && !old_v[cpu] && !old_q[cpu] && ((!cpu && due[ch]) || trg[k] || fresh);
@@ -157,7 +160,7 @@ module sys_dma (
 	end
 	wire l_go = reg_gnt && !rise && !hit;  // the register RAM's port is the loader's
 	assign reg_raddr = rise || hit ? {cpu, 1'b0, hit, ch} : {lk[2], 1'b0, lst == L_CNT, lk[1:0]};
-	wire [20:0] l_mask = !lk[2] ? 21'h1F_FFFF : lk[1:0] == 2'd3 ? 21'h00_FFFF : 21'h00_3FFF;
+	wire [20:0] l_mask = !lk[2] || dsi ? 21'h1F_FFFF : lk[1:0] == 2'd3 ? 21'h00_FFFF : 21'h00_3FFF;
 	wire [20:0] l_rem = cnt_rd[20:0] & l_mask;
 
 	// ---- which channel is next. `first`: the ARM7's goes before the ARM9's, both in main RAM.
@@ -175,12 +178,12 @@ module sys_dma (
 	assign pick = |cand[3:0] && !(|cand[7:4] && first) ? {1'b0, p9} : {1'b1, p7};
 	wire over = prio7 && um[pick] && um[ek];  // the same between the pick and the engine's channel
 
-	wire e_cpu = ek[2];
+	wire e_cpu = ek[2] && !dsi;
 	// a count of 0 means cmask + 1 units: the remaining count is kept masked
 	// and the run ends when its masked decrement reaches 0, so 0 wraps there
 	wire [20:0] cmask = !e_cpu ? 21'h1F_FFFF : ek[1:0] == 2'd3 ? 21'h00_FFFF : 21'h00_3FFF;
 
-	wire gx = !e_cpu && mode[{1'b0, ek[1:0]}] == 3'd7;
+	wire gx = !e_cpu && mode[ek] == 3'd7;
 
 	wire s32 = e_s32;  // the run's unit size
 	wire pr;  // this request is two 16-bit units
@@ -191,7 +194,7 @@ module sys_dma (
 	wire u_dst = e_dst[31:24] == 8'h05 || e_dst[31:24] == 8'h06 || e_dst[31:24] == 8'h07 ||
 		(e_dst[31:24] == 8'h04 && !(e_dst[23:12] == 12'd0 && e_dst[11:4] == 8'h10));
 	wire s_main = e_src[31:24] == 8'h02;
-	wire s_fill = e_sctl == 2'd2 && e_src[27:4] == 24'h40000E;
+	wire s_fill = e_sctl == 2'd2 && (e_src[27:4] == 24'h40000E || dsi && e_src[27:8] == 20'h40041);  // (NDMAxFDATA)
 	wire u_src = s_main || e_src[31:24] == 8'h03 || (e_src[31:24] == 8'h04 && !s_fill) ||
 		e_src[31:24] == 8'h05 || e_src[31:24] == 8'h06 || e_src[31:24] == 8'h07;
 	wire s_io = e_src[31:24] == 8'h04;
@@ -414,13 +417,14 @@ module sys_dma (
 				inprog[k] <= 1'b0;  // the count starts anew, also after a stop halfway
 				rdy[k]    <= 1'b0;
 				if (!cpu) due[ch] <= 1'b0;  // (only another DMA gets here with it set)
-				mode[k] <= cpu ? {1'b0, wdata[29:28]} : wdata[29:27];
+				mode[k] <= cpu && !dsi ? {1'b0, wdata[29:28]} : wdata[29:27];
 			end
-			if (rise && (cpu ? wdata[29:28] == 2'd0 : wdata[29:27] == 3'd0)) run[k] <= 1'b1;
+			if (rise && (cpu && !dsi ? wdata[29:28] == 2'd0 : wdata[29:27] == 3'd0)) run[k] <= 1'b1;
 		end
 	end
 
-	assign busy = {|run[7:4], |run[3:0]} | old_v | old_q;
+	wire [1:0] cpus = {|run[7:4], |run[3:0]} | old_v | old_q;
+	assign busy = dsi ? {1'b0, |cpus} : cpus;
 
 	assign irq9 = fin[3:0];
 	assign irq7 = fin[7:4];

@@ -10,6 +10,7 @@ module arm_cpu
 	input  logic        rst,
 	input  logic        rst9,
 	input  logic        rst7,
+	input  logic        dsi,      // main RAM has 16 MB
 	input  logic [ 1:0] run,
 	input  logic [ 1:0] irq,
 	input  logic [ 1:0] fiq,
@@ -146,6 +147,7 @@ module arm_cpu
 		.clk     (clk),
 		.clk_it  (clk_it),
 		.rst     (rst),
+		.dsi     (dsi),
 		.i_req   (m9_ireq),
 		.i_addr  (i_addr),
 		.i_addr_s(i_addr_s),

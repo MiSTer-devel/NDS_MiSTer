@@ -21,7 +21,7 @@ module nds_fr_arb (
 	output logic        a_done,
 	input  logic        f_req,
 	input  logic        f_we,
-	input  logic [17:2] f_addr,
+	input  logic [19:2] f_addr,
 	input  logic [ 3:0] f_be,
 	input  logic [31:0] f_wdata,
 	output logic        f_done,
@@ -30,7 +30,7 @@ module nds_fr_arb (
 	output logic        fr_req,
 	output logic        fr_pre,    // a client owns the SRAM (a register, set whenever fr_req is)
 	output logic        fr_we,
-	output logic [17:2] fr_addr,
+	output logic [19:2] fr_addr,
 	output logic [ 3:0] fr_be,
 	output logic [31:0] fr_wdata,
 	input  logic        fr_done,
@@ -78,8 +78,8 @@ module nds_fr_arb (
 			if (own == O_A) hold <= 1'b1;
 			else own <= O_NONE;
 			if (own == O_L || (own == O_F && f_we)) begin
-				inv      <= 1'b1;
-				inv_addr <= fr_addr;
+				inv      <= fr_addr[19:18] == 2'b00;
+				inv_addr <= fr_addr[17:2];
 			end
 		end
 	end
@@ -87,7 +87,7 @@ module nds_fr_arb (
 	assign fr_pre   = own != O_NONE;
 	assign fr_we    = own == O_L ? 1'b1 : own == O_A ? a_we : f_we;
 	assign fr_burst = own == O_A && a_burst && !a_we;
-	assign fr_addr  = own == O_L ? l_addr : own == O_A ? a_addr : f_addr;
+	assign fr_addr  = own == O_L ? {2'b00, l_addr} : own == O_A ? {2'b00, a_addr} : f_addr;
 	assign fr_be    = own == O_L ? 4'hF : own == O_A ? a_be : f_be;
 	assign fr_wdata = own == O_L ? l_wdata : own == O_A ? a_wdata : f_wdata;
 	assign l_done   = own == O_L && fr_done;

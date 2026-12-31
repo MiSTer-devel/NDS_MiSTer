@@ -1,5 +1,5 @@
 // Two clients on the main-RAM port: a, the bus fabric (CPUs, DMA, sound), and b, the 3D polygon store at
-// 0x400000 and up. a goes first; when both wait after a turn of a's, b goes, unless b wants to write and is
+// mr_addr bit 22 on. a goes first; when both wait after a turn of a's, b goes, unless b wants to write and is
 // not urgent. A client holds its request until ack. A write ends there; a read then returns its words on
 // rvalid, and the port stays with its client until the last one.
 module nds_mr_arb (
@@ -7,7 +7,7 @@ module nds_mr_arb (
 	input  logic        rst,
 	input  logic        a_req,
 	input  logic        a_we,
-	input  logic [21:2] a_addr,
+	input  logic [23:2] a_addr,
 	input  logic [ 3:0] a_be,
 	input  logic [31:0] a_wdata,
 	output logic        a_ack,
@@ -28,7 +28,7 @@ module nds_mr_arb (
 	output logic        b_wnext,
 	output logic        mr_req,
 	output logic        mr_we,
-	output logic [22:2] mr_addr,
+	output logic [24:2] mr_addr,  // {a's bits 23:22, the store, 21:2}
 	output logic [ 3:0] mr_be,
 	output logic [31:0] mr_wdata,
 	input  logic        mr_ack,
@@ -100,7 +100,7 @@ module nds_mr_arb (
 	assign b_wnext  = sel_b && !rd && mr_wnext;
 	assign mr_req   = (on_a || on_b) && !rd;
 	assign mr_we    = sel_b ? b_we : a_we;
-	assign mr_addr  = sel_b ? b_addr : {1'b0, a_addr};
+	assign mr_addr  = sel_b ? {2'b00, b_addr} : {a_addr[23:22], 1'b0, a_addr[21:2]};
 	assign mr_be    = sel_b ? 4'hF : a_be;
 	assign mr_wdata = sel_b ? b_wdata : a_wdata;
 	assign a_ack    = own == O_A && !rd && mr_ack;

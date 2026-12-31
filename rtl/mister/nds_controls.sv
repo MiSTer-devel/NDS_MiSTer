@@ -57,8 +57,9 @@ module nds_controls (
 		endcase
 	wire  [11:0] btn = {joy[11:4], dir};
 	logic [11:0] taken;
-	wire  [11:0] game = btn & ~taken & (alt ? ~SHIFTED : 12'hFFF);
-	wire  [11:0] extra = alt ? btn & SHIFTED : 12'd0;
+	logic [11:0] kept;  // down since before Alt: they stay the game's, so that a run goes on
+	wire  [11:0] game = btn & ~taken & (alt ? ~SHIFTED | kept : 12'hFFF);
+	wire  [11:0] extra = alt ? btn & SHIFTED & ~kept : 12'd0;
 	// An analog trigger near its threshold comes and goes. A screen button counts as let go when it has been up for
 	// five frames, so each press works once.
 	localparam logic [2:0] UP = 3'd5;
@@ -137,6 +138,7 @@ module nds_controls (
 	assign pen    = seen && touch;
 	always_ff @(posedge clk) begin
 		taken  <= btn & (taken | extra);
+		kept   <= btn & ~taken & (kept | {12{!alt}});
 		swap_q <= p_swap;
 		mode_q <= p_mode;
 		if (r_swap) up_swap <= UP;
@@ -178,6 +180,7 @@ module nds_controls (
 			{swapped, held}              <= 6'd0;
 			{up_swap, up_mode}           <= 6'd0;
 			taken                        <= 12'd0;
+			kept                         <= 12'd0;
 			px                                <= {8'd128, 4'd0};
 			py                                <= {8'd96, 4'd0};
 			show                              <= 8'd0;

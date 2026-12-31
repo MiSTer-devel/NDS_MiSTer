@@ -11,6 +11,7 @@ module cpu_domain (
 	input  logic        cpu_rst,    // the CPUs' reset
 	input  logic        cpu_rst9,   // copies of cpu_rst for arm9_core and arm7_ds alone
 	input  logic        cpu_rst7,
+	input  logic        dsi,        // main RAM has 16 MB
 	input  logic [ 1:0] run,
 	input  logic [ 1:0] irq,
 	input  logic        wake7,
@@ -93,6 +94,7 @@ module cpu_domain (
 		.rst     (c_cpu_rst),
 		.rst9    (cpu_rst9),
 		.rst7    (cpu_rst7),
+		.dsi,
 		.run     (c_run),
 		.wake7   (c_wake7),
 		.irq     (c_irq),

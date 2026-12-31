@@ -12,12 +12,14 @@ Any MiSTer with a 32 MB SDRAM module or larger. Put these into `games/NDS`:
 | `*.nds` | games |
 | `boot0.rom` | DS ARM9 BIOS, 4 KB (optional) |
 | `boot1.rom` | DS ARM7 BIOS, 16 KB (optional) |
+| `boot2.rom` | font for DSi games, comes with the core (needed by some of them) |
 | `boot1.vhd` | Image for BIOS settings storage, 256 KB blank file (optional) |
 
 There is an open source BIOS integrated so no BIOS files are required unless you want the authentic experience. With BIOS files, *System → BIOS* still lets you choose the built-in one; it counts after a reset.
 
-Games should be decrypted ROMs.
+Encrypted and decrypted dumps both work.
 
+DSi games that were sold as downloads (DSiWare) are picked like the others. They need a 64 MB SDRAM module or larger. Save states don't work with them, nor do games that need the camera.
 
 Games up to 472 MB load directly. Full 512 MB files, such as Pokémon Black 2 and White 2, take about five minutes; a trimmed copy loads at once.
 

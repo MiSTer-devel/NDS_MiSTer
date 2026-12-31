@@ -2,7 +2,8 @@
 // same from power-up on, in every mode, so that no display has to find the signal again.
 //
 //   side by side   512 different pixels, 6 clocks each: the primary screen left, the other right
-//   toggle         256 pixels sent twice, 5 and 6 clocks: square pixels on a CRT
+//   toggle         256 pixels sent twice, 5 and 6 clocks: square pixels on a CRT. For the framework's line doubler
+//                  all 6 clocks: it works out the length of a pixel and needs it even
 //
 // The DS keeps the same time: its reset ends when ds_go comes, so that its line 0 begins three lines before
 // ours. It draws line y between its HBlank (3/4 into line y) and, in a heavy scene, that of line y + 2; line
@@ -25,6 +26,7 @@ module nds_video (
 	output logic        frame,      // one clock per frame, below the picture
 	// what to show
 	input  logic        toggle,     // toggle mode, else side by side
+	input  logic        even,       // the line doubler is on
 	input  logic        lower,      // side by side: the lower screen is left; toggle: it is the one shown
 	input  logic        cur_on,     // cursor on the lower screen
 	input  logic        cur_down,   // it touches
@@ -46,7 +48,7 @@ module nds_video (
 
 	logic [12:0] h = 13'd0;
 	logic [ 8:0] v = 9'd0;
-	logic        tog, low;  // the modes of this frame
+	logic        tog, low, slim;  // the modes of this frame; pixels of 5 and 6 clocks
 	always_ff @(posedge clk) begin
 		h     <= h + 13'd1;
 		frame <= 1'b0;
@@ -56,6 +58,7 @@ module nds_video (
 			if (v == 9'd200) begin
 				frame <= 1'b1;
 				tog   <= toggle;
+				slim  <= toggle && !even;
 				low   <= lower;
 			end
 		end
@@ -81,7 +84,7 @@ module nds_video (
 	// ---- pixels
 	logic [ 2:0] n = 3'd0;  // clocks left of this pixel
 	logic [ 9:0] x = 10'd512;  // pixel of the 512, 512 and up: outside
-	wire  [12:0] start = tog ? 13'(LEFT + (WIDE - NARROW) / 2) : 13'(LEFT);
+	wire  [12:0] start = slim ? 13'(LEFT + (WIDE - NARROW) / 2) : 13'(LEFT);
 	wire         right = !tog && x[8];
 	wire         scr = low ^ right;  // the screen at x: 1 lower
 	wire  [ 7:0] px = tog ? x[8:1] : x[7:0];
@@ -95,12 +98,12 @@ module nds_video (
 		in_d <= {in_d[0], !x[9]};
 		if (h == start) begin
 			x       <= 10'd0;
-			n       <= tog ? 3'd4 : 3'd5;
+			n       <= slim ? 3'd4 : 3'd5;
 			ce_d[0] <= 1'b1;
 		end else if (n != 3'd0) n <= n - 3'd1;
 		else begin
 			if (!x[9]) x <= x + 10'd1;
-			n       <= tog && !x[0] ? 3'd5 : tog ? 3'd4 : 3'd5;
+			n       <= slim && x[0] ? 3'd4 : 3'd5;
 			ce_d[0] <= 1'b1;
 		end
 		// the cursor: a cross of 9 pixels with an open centre, filled while it touches

@@ -27,6 +27,7 @@ module arm9_mem
 	input  logic  clk,
 	input  logic  clk_it,  // clk 1 ns early (I-tag RAM port B)
 	input  logic  rst,
+	input  logic  dsi,     // main RAM has 16 MB, all of it cached
 	// fetch: request in F, answer in F2
 	input  logic        i_req,
 	input  logic [31:0] i_addr,
@@ -98,14 +99,15 @@ module arm9_mem
 	wire [ 7:0] icb = 8'h0;  // the I cacheable bits read 0
 	wire [31:0] dap = 32'h0, iap = 32'h0;  // c5 extended access permissions
 
-	// Data cacheability is matched in main RAM only (0x02000000-0x023FFFFF), the
-	// one cached range. Set at each region's c6 write: whether it reaches into main
-	// RAM (mr_v) and its base and mask in address bits 21:12. Matched in WB (w_rm).
-	logic [7:0] mr_v, w_rm;
+	// Data cacheability is matched in main RAM only (0x02000000-0x023FFFFF, of a DSi's game
+	// 0x02000000-0x02FFFFFF), the one cached range. Set at each region's c6 write: its base and
+	// mask in address bits 23:12. Matched in WB (w_rm).
+	logic [7:0] w_rm;
 
-	// per region and pair of address bits {21:20} .. {13:12}: compare both bits
-	// {1, base}, the upper one {0, 1, base} or none {0, 0, 0}
-	logic [14:0] mr_p[0:7];
+	// per region and pair of address bits {23:22} .. {13:12}: compare both bits
+	// {1, base}, the upper one {0, 1, base} or none {0, 0, 0}; the first pair's {0, 0, 1}
+	// never matches: the region is off or lies elsewhere
+	logic [17:0] mr_p[0:7];
 	function automatic logic [2:0] rg_code(input logic [1:0] b, input logic [1:0] m);
 		return m[0] ? {1'b1, b} : m[1] ? {2'b01, b[1]} : 3'b000;
 	endfunction
@@ -130,9 +132,10 @@ module arm9_mem
 	// I-cacheable ranges (there is no I-side MPU lookup): main RAM, 0x02000000-
 	// 0x023FFFFF, and the BIOS, 0xFFFF0000-0xFFFF7FFF, which the NitroSDK's c2 bits
 	// make cacheable on the DS. Main RAM's mirrors stay uncached. Address bits 23:22
-	// tell the two apart, so a tag compare of bits 23 down stays exact.
-	function automatic logic icr(input logic [31:0] a);
-		return a[31:22] == 10'h008 || a[31:15] == 17'h1FFFE;
+	// tell the two apart, so a tag compare of bits 23 down stays exact. For that a DSi's
+	// main RAM is cached for fetches only up to 0x02BFFFFF.
+	function automatic logic icr(input logic [31:0] a, input logic big);
+		return a[31:24] == 8'h02 && (a[23:22] == 2'b00 || big && a[23:22] != 2'b11) || a[31:15] == 17'h1FFFE;
 	endfunction
 
 	wire mpu_en = ctrl[0];
@@ -227,8 +230,8 @@ module arm9_mem
 	logic [31:0] w_addr, w_wdata;  // registered data request (WB)
 	assign d_wa = w_addr;
 	assign d_wd = w_wdata;
-	// w_addr's bits 21:12 again for the region match alone (timing)
-	(* preserve, dont_merge *)logic [ 9:0] w_pg;
+	// w_addr's bits 23:12 again for the region match alone (timing)
+	(* preserve, dont_merge *)logic [11:0] w_pg;
 	// and again for the read data's selects: TCM matches, read buffer hit (timing)
 	(* preserve, dont_merge *)logic [31:2] w_ra;
 
@@ -309,11 +312,11 @@ module arm9_mem
 
 		end
 	endgenerate
-	// A D tag lane stores only {valid, tag bits 21:DSB+5}. Only main RAM's first
-	// 4 MB is data cached, so a valid lane's bits 31:22 are 0x008; they are put
-	// back on the read, and every use of a tag is gated by its valid bit. The dirty
-	// bits are in their own RAM (below).
-	localparam int DSW = DTW - 9;  // stored D lane
+	// A D tag lane stores only {valid, tag bits 23:DSB+5}. Only main RAM is data
+	// cached, so a valid lane's bits 31:24 are 0x02; they are put back on the read,
+	// and every use of a tag is gated by its valid bit. The dirty bits are in their
+	// own RAM (below).
+	localparam int DSW = DTW - 7;  // stored D lane
 	logic [(WAYS+1)*DSW-1:0] dts_ad, dts_aq, dts_bq;
 
 	always_comb
@@ -323,10 +326,10 @@ module arm9_mem
 				dt_aq[x*DLW+:DLW]  = DLW'(dts_aq[x*DSW+:DSW]);
 				dt_bq[x*DLW+:DLW]  = DLW'(dts_bq[x*DSW+:DSW]);
 			end else begin
-				dts_ad[x*DSW+:DSW] = {dt_ad[x*DLW+DTW+1], dt_ad[x*DLW+:DTW-10]};
+				dts_ad[x*DSW+:DSW] = {dt_ad[x*DLW+DTW+1], dt_ad[x*DLW+:DTW-8]};
 
-				dt_aq[x*DLW+:DLW]  = {dts_aq[x*DSW+DSW-1], 1'b0, 10'h008, dts_aq[x*DSW+:DTW-10]};
-				dt_bq[x*DLW+:DLW]  = {dts_bq[x*DSW+DSW-1], 1'b0, 10'h008, dts_bq[x*DSW+:DTW-10]};
+				dt_aq[x*DLW+:DLW]  = {dts_aq[x*DSW+DSW-1], 1'b0, 8'h02, dts_aq[x*DSW+:DTW-8]};
+				dt_bq[x*DLW+:DLW]  = {dts_bq[x*DSW+DSW-1], 1'b0, 8'h02, dts_bq[x*DSW+:DTW-8]};
 			end
 		end
 
@@ -346,12 +349,12 @@ module arm9_mem
 		.b_q   (dts_bq)
 	);
 	// An I tag lane stores only {valid, tag bits 23:ISB+5}. A valid line is main
-	// RAM or BIOS (icr), so its main flag is 1 and bits 31:24 follow from bit 23
-	// (0: 0x02, 1: 0xFF); they are put back on the read.
+	// RAM or BIOS (icr), so its main flag is 1 and bits 31:24 follow from bits 23:22
+	// (11: 0xFF, else 0x02); they are put back on the read.
 	localparam int ISW = ITW - 7;  // stored I lane
 	logic [(IWAYS+1)*ISW-1:0] its_ad, its_aq, its_bq;
-	function automatic logic [7:0] ihi(input logic b23);
-		return b23 ? 8'hFF : 8'h02;
+	function automatic logic [7:0] ihi(input logic [23:22] b);
+		return &b ? 8'hFF : 8'h02;
 	endfunction  // tag bits 31:24
 	generate
 		if (1) begin : g_itrim
@@ -365,10 +368,10 @@ module arm9_mem
 						its_ad[x*ISW+:ISW] = {it_ad[x*ILW+ITW], it_ad[x*ILW+:ITW-8]};
 
 						it_aq[x*ILW+:ILW] = {
-							{2{its_aq[x*ISW+ISW-1]}}, ihi(its_aq[x*ISW+ITW-9]), its_aq[x*ISW+:ITW-8]
+							{2{its_aq[x*ISW+ISW-1]}}, ihi(its_aq[x*ISW+ITW-10+:2]), its_aq[x*ISW+:ITW-8]
 						};
 						it_bq[x*ILW+:ILW] = {
-							{2{its_bq[x*ISW+ISW-1]}}, ihi(its_bq[x*ISW+ITW-9]), its_bq[x*ISW+:ITW-8]
+							{2{its_bq[x*ISW+ISW-1]}}, ihi(its_bq[x*ISW+ITW-10+:2]), its_bq[x*ISW+:ITW-8]
 						};
 					end
 				end
@@ -629,11 +632,13 @@ module arm9_mem
 	(* keep = 1 *)wire             tm_ih = (w_ra[31:22] & itcm_mask[19:10]) == 10'h0;
 	wire             tm_i = itcm_en && tm_il && tm_ih && (w_we || !itcm_ld);
 	wire             tm_d = dtcm_en && ((w_ra[31:12] & dtcm_mask) == dtcm_base) && (w_we || !dtcm_ld);
-	// the D ways' tag hits (valid, bits 21:DSB+5)
+	// a request to the cached range
+	wire             w_ram = w_addr[31:24] == 8'h02 && (dsi || w_addr[23:22] == 2'b00);
+	// the D ways' tag hits (valid, bits 23:DSB+5)
 	logic [WAYS-1:0] hsv;
 	always_comb
 		for (int w = 0; w < WAYS; w++)
-			hsv[w] = dt_bq[w*DLW+DTW+1] && dt_bq[w*DLW+:17-DSB] == w_addr[21:DSB+5];
+			hsv[w] = dt_bq[w*DLW+DTW+1] && dt_bq[w*DLW+:19-DSB] == w_addr[23:DSB+5];
 
 	logic [WB-1:0] wd_way;
 	logic          wd_thit;  // the tag compare alone (without der)
@@ -662,7 +667,7 @@ module arm9_mem
 		// cacheable / bufferable only in main RAM, by the highest matching region's C
 		// and B bits; no permission checks
 		logic found;
-		found    = w_addr[31:22] == 10'h008;
+		found    = w_ram;
 		wd_abort = 1'b0;  // no MPU data aborts
 		wd_itcm  = tm_i;
 		wd_dtcm  = !tm_i && tm_d;
@@ -779,14 +784,16 @@ module arm9_mem
 	// ahead of the tag compare. A c6 write the request's E saw in WB is in by now.
 	generate
 		for (g6n = 0; g6n < 8; g6n = g6n + 1) begin : g_n
-			(* keep = 1 *) wire [4:0] pm;
+			(* keep = 1 *) wire [5:0] pm;
 			for (g6q = 0; g6q < 5; g6q = g6q + 1) begin : g_q
 
 				assign pm[g6q] = mr_p[g6n][3*g6q+2] ? w_pg[2*g6q+:2] == mr_p[g6n][3*g6q+:2] :
 					!mr_p[g6n][3*g6q+1] || w_pg[2*g6q+1] == mr_p[g6n][3*g6q];
 
 			end
-			assign w_rm[g6n] = mr_v[g6n] && (&pm);
+			assign pm[5] = mr_p[g6n][17] ? w_pg[11:10] == mr_p[g6n][16:15] :
+				mr_p[g6n][16] ? w_pg[11] == mr_p[g6n][15] : !mr_p[g6n][15];
+			assign w_rm[g6n] = &pm;
 		end
 	endgenerate
 	always_ff @(posedge clk) begin
@@ -805,7 +812,7 @@ module arm9_mem
 			nc = rst ?
 				RESET_CTRL : (cp_write && w_crn == 4'd1) ? (w_wdata & 32'h000FF085) | 32'h00000078 : ctrl;
 
-			f_ic <= nc[0] && nc[12] && (i_rdr ? icr(i_addr_r) : icr(i_addr_s));
+			f_ic <= nc[0] && nc[12] && (i_rdr ? icr(i_addr_r, dsi) : icr(i_addr_s, dsi));
 		end
 	end
 
@@ -856,7 +863,7 @@ module arm9_mem
 	// d_ok in two parts for timing: ok_e, whatever the region, and ok_t, which
 	// depends on the region's C and B bits
 	wire ok_e = wcp_e ? cp_ok : !wq_e || wd_abort || tm_i || tm_d || der;  // whatever the region
-	wire ok_mm = mpu_en && dc_en && w_addr[31:22] == 10'h008;  // the C bits count
+	wire ok_mm = mpu_en && dc_en && w_ram;  // the C bits count
 
 	wire ok_t, sc_w, sc_d;
 	generate
@@ -958,7 +965,7 @@ module arm9_mem
 
 	// The store's cache write, reduced like d_ok. sc_w: a hit store writes the way
 	// (C, and B or room in the write buffer); sc_d: it makes the line dirty (C and B).
-	wire sc_e = mpu_en && dc_en && w_addr[31:22] == 10'h008 && wq_e && !wcp_e && w_we && !tm_i && !tm_d &&
+	wire sc_e = mpu_en && dc_en && w_ram && wq_e && !wcp_e && w_we && !tm_i && !tm_d &&
 		d_port_free;
 	logic [WAYS-1:0] sc_h;  // the way the store hits (the last one, as wd_way)
 	always_comb begin
@@ -1032,7 +1039,8 @@ module arm9_mem
 	(* keep = 1 *)wire c_l = w_addr[6:5] == dp_a[6:5] && w_req && !w_we;
 
 	(* keep = 1 *)wire c_a = &c && c_l;
-	(* keep = 1 *)wire m_h = w_addr[31:26] == 6'h00, m_l = w_addr[25:22] == 4'h8 && !d_kill;
+	(* keep = 1 *)wire m_h = w_addr[31:26] == 6'h00;
+	(* keep = 1 *)wire m_l = w_addr[25:24] == 2'b10 && w_addr[23:22] == dp_a[23:22] && !d_kill;
 	(* keep = 1 *)wire g_l = darr[{1'b0, w_addr[3:2]}], g_h = darr[{1'b1, w_addr[3:2]}];
 	assign der = c_a && m_h && m_l && (w_addr[4] ? g_h : g_l);
 
@@ -1144,7 +1152,7 @@ module arm9_mem
 		ic_we  = '0;
 		it_aa  = ip_a[ISB+4:5];
 
-		it_ad  = {{(ILW - IWB) {1'b0}}, ilru + 1'b1, {IWAYS{icr(ia), 1'b1, ia[31:ISB+5]}}};
+		it_ad  = {{(ILW - IWB) {1'b0}}, ilru + 1'b1, {IWAYS{icr(ia, dsi), 1'b1, ia[31:ISB+5]}}};
 
 		it_we  = '0;
 		busy_d = 1'b0;
@@ -1329,7 +1337,7 @@ module arm9_mem
 
 			w_be      <= d_be;
 			w_addr    <= d_addr;
-			w_pg      <= d_addr[21:12];
+			w_pg      <= d_addr[23:12];
 
 			w_ra      <= d_addr[31:2];
 
@@ -1351,7 +1359,7 @@ module arm9_mem
 			dcb       <= 8'h0;
 			wbb       <= 8'h0;
 
-			mr_v      <= 8'h0;
+			for (int n = 0; n < 8; n++) mr_p[n][17:15] <= 3'b001;
 			dtcm_base <= 20'h0;
 			dtcm_mask <= 20'hFFFFF;
 			itcm_mask <= 20'hFFFFF;
@@ -1390,11 +1398,10 @@ module arm9_mem
 					4'd5:    ;
 					4'd6: begin
 
-						mr_v[w_crm[2:0]] <= w_wdata[0] &&
-							((w_wdata[31:22] ^ 10'h008) & c6_msk[19:10]) == 10'h0;
-
-						for (int q = 0; q < 5; q++)
+						for (int q = 0; q < 6; q++)
 						mr_p[w_crm[2:0]][3*q+:3] <= rg_code(w_wdata[12+2*q+:2], c6_msk[2*q+:2]);
+						if (!w_wdata[0] || ((w_wdata[31:24] ^ 8'h02) & c6_msk[19:12]) != 8'h0)
+							mr_p[w_crm[2:0]][17:15] <= 3'b001;
 
 					end
 					4'd9: begin

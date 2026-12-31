@@ -12,6 +12,7 @@ module nds_fabric #(
 ) (
 	input  logic        clk,
 	input  logic        rst,
+	input  logic        dsi,       // a DSi's game: 16 MB of main RAM, extra work RAM, the ARM7's windows
 	input  logic  [1:0] wramcnt,
 	input  logic        dm_req,    // DMA (nds_sys)
 	input  logic        dm_we,
@@ -74,7 +75,7 @@ module nds_fabric #(
 	// 32-byte line from mr_addr, wrapping.
 	output logic        mr_req,
 	output logic        mr_we,
-	output logic [21:2] mr_addr,
+	output logic [23:2] mr_addr,
 	output logic  [3:0] mr_be,
 	output logic [31:0] mr_wdata,
 	input  logic        mr_ack,
@@ -90,7 +91,7 @@ module nds_fabric #(
 	input  logic        ch_win,  // not used here
 	output logic        fx_req,
 	output logic        fx_we,
-	output logic [17:2] fx_addr,
+	output logic [19:2] fx_addr,
 	output logic  [3:0] fx_be,
 	output logic [31:0] fx_wdata,
 	input  logic        fx_done,
@@ -130,7 +131,7 @@ module nds_fabric #(
 	// GBA slot (nds_gbaslot), request held until ack; the other fields are vr_*'s
 	input  logic        gb_own7,   // the ARM7 has the slot; the other CPU reads 0 and its writes do nothing
 	output logic        gb_req,
-	output logic [25:0] gb_addr,
+	output logic [27:0] gb_addr,
 	input  logic        gb_ack,
 	input  logic [31:0] gb_rdata,
 	input  logic        gx_on,
@@ -154,7 +155,7 @@ module nds_fabric #(
 	// ---------------------------------------------------------------- request
 	typedef enum logic [3:0] {
 		T_NONE, T_MAIN, T_SWRAM, T_WRAM7, T_BIOS9, T_BIOS7, T_BOOT, T_IO,
-		T_PAL, T_OAM, T_VRAM, T_GBA
+		T_PAL, T_OAM, T_VRAM, T_GBA, T_XRAM
 	} tgt_t;
 	typedef enum logic [2:0] { S_IDLE, S_GO, S_RAM, S_MAIN, S_FILL, S_WAIT, S_DONE, S_FR } st_t;
 
@@ -189,7 +190,7 @@ module nds_fabric #(
 			if (addr[31]) tgt = addr[15] || addr[14] ? T_BOOT : T_BIOS9;
 			else case (addr[30:24])
 				7'h02: tgt = T_MAIN;
-				7'h03: tgt = ss_mode && addr[23] ? T_WRAM7 : sw_ok ? T_SWRAM : T_NONE;
+				7'h03: tgt = ss_mode && addr[23] ? T_WRAM7 : xram ? T_XRAM : sw_ok ? T_SWRAM : T_NONE;
 				7'h04: tgt = T_IO;
 				7'h05: tgt = T_PAL;
 				7'h06: tgt = T_VRAM;
@@ -205,10 +206,22 @@ module nds_fabric #(
 				8'h04: tgt = T_IO;
 				8'h06: tgt = T_VRAM;
 				8'h08, 8'h09, 8'h0A: tgt = T_GBA;
+				8'h0B, 8'h0D: tgt = dsi ? T_GBA : T_NONE;
 				default: tgt = T_NONE;
 			endcase
 		end
 	end
+	// The DSi's work RAM for the ARM9, 512 KB at 0x03700000 and its second half again at 0x03780000. A DSi can
+	// give these banks to the ARM7 or move them; the games leave them there
+	wire xram = dsi && addr[23:20] == 4'h7 && addr[19:18] != 2'b11;
+
+	// main RAM: 4 MB and their mirrors, or 16 MB
+	function automatic logic [23:2] ram(input logic [23:2] a);
+		ram = {a[23:22] & {2{dsi}}, a[21:2]};
+	endfunction
+	wire [23:2] ram_a = ram(addr[23:2]);
+	wire [23:2] ram_d = ram(dm_src[23:2]);
+	wire [23:2] ram_s = ram(sn_addr[23:2]);
 
 	// The ARM9's byte writes to palette, VRAM and OAM are ignored
 	wire byte_w   = be == 4'b0001 || be == 4'b0010 || be == 4'b0100 || be == 4'b1000;
@@ -225,24 +238,24 @@ module nds_fabric #(
 	localparam bit B16 = 1'b1;
 	localparam int NS = 6;
 	// read-ahead: first line, one or two lines, which one is arriving
-	logic [21:5]  raq;
+	logic [23:5]  raq;
 	logic         ran16, ra_h;
 	wire  [1:0]   ra_s = {raq[6], ran16 ? ra_h : raq[5]};
 	wire  [2:0]   ci;
 	assign ci = cls[1] ? 3'd2 + {1'b0, addr[6:5]} : {1'b0, cls};
 	assign cls = mst == 2'd0 ? {1'b1, dsl} : mst == 2'd1 ? 2'd0 : 2'd1;
 	logic [NS-1:0] lb_v;
-	logic [21:4]  lb_tag [NS];
+	logic [23:4]  lb_tag [NS];
 	// The sound side path's state (below); while it runs, the main RAM port and tag compares are its own
 	typedef enum logic [1:0] { SD_IDLE, SD_MAIN, SD_FILL, SD_ACK } sd_t;
 	sd_t         sd_st;
 
-	wire [21:4] tag_compare_addr = sd_st == SD_MAIN ? sn_addr[21:4] : addr[21:4];
+	wire [23:4] tag_compare_addr = sd_st == SD_MAIN ? ram_s[23:4] : ram_a[23:4];
 
 	logic [NS-1:0] t_eq5, t_eq;
 	always_comb for (int c = 0; c < NS; c++) begin
-		t_eq5[c] = c >= 2 ? lb_tag[c][21:7] == tag_compare_addr[21:7] && tag_compare_addr[6:5] == 2'(c - 2) : c >= 2 ? lb_tag[c][21:6] == tag_compare_addr[21:6] && tag_compare_addr[5] == (c == 3)
-								  : lb_tag[c][21:5] == tag_compare_addr[21:5];
+		t_eq5[c] = c >= 2 ? lb_tag[c][23:7] == tag_compare_addr[23:7] && tag_compare_addr[6:5] == 2'(c - 2)
+								  : lb_tag[c][23:5] == tag_compare_addr[23:5];
 		t_eq[c]  = t_eq5[c] && ((c >= 2) || lb_tag[c][4] == tag_compare_addr[4]);
 	end
 	wire          lb_hit = lb_v[ci] && t_eq[ci];
@@ -293,10 +306,12 @@ module nds_fabric #(
 	logic ka_q, qa_q;
 	wire  ss_keep = tgt_q == T_IO && we && !ss_mode && ka_q;
 	wire  [47:0] sq_q;
-	assign fx_addr  = sq_on ? {4'b1000, sq_q[47:36]} : tgt_q == T_IO ? {4'b1000, cpu, addr[12:2]} :
+	wire [17:2] fx_ds = tgt_q == T_IO ? {4'b1000, cpu, addr[12:2]} :
 					  tgt_q == T_WRAM7 ? {cpu ? 2'b00 : addr[17:16], addr[15:2]} : tgt_q == T_SWRAM ? {3'b010, sw_a} :
 					  tgt_q == T_BIOS9 ? {6'b011100, addr[11:2]} :
 					  tgt_q == T_BOOT ? (ch_a ? {4'b1010, addr[13:2]} : addr[14] ? {4'b1001, addr[13:2]} : {5'b01111, addr[12:2]}) : {4'b0110, addr[13:2]};
+	assign fx_addr  = sq_on ? {6'b001000, sq_q[47:36]} : tgt_q == T_XRAM ? {1'b1, |addr[19:18], addr[17:2]} :
+					  {tgt_q == T_WRAM7 && !cpu ? addr[19:18] : 2'b00, fx_ds};
 	assign fx_be    = sq_on ? sq_q[35:32] : be;
 	assign fx_wdata = sq_on ? sq_q[31:0] : wdata;
 	// The copies queue: the last write waits in sq_t*, where a write to the same register merges; then a
@@ -357,14 +372,14 @@ module nds_fabric #(
 
 	// The hit test uses dm_src, not dm_addr: they are equal on a read, and this keeps sys_dma's address mux
 	// out of the path
-	wire [21:4] dm_qs = {dm_src[21:5], 1'b0};
+	wire [23:4] dm_qs = {ram_d[23:5], 1'b0};
 
 	wire d3 = dm_src[5];
 
 	logic dhb;
 	always_comb begin
 		dhb = 1'b0;
-		for (int c = 2; c < NS; c++) dhb |= lb_v[c] && lb_tag[c][21:7] == dm_qs[21:7] && dm_src[6:5] == 2'(c - 2);
+		for (int c = 2; c < NS; c++) dhb |= lb_v[c] && lb_tag[c][23:7] == dm_qs[23:7] && dm_src[6:5] == 2'(c - 2);
 	end
 	// A read hit. Not for a unit that writes main RAM, whose request would meet the read-ahead on the port.
 	wire dm_hit = !dm_we && dm_src[31:24] == 8'h02 && (dhb && dm_dst[31:24] != 8'h02);
@@ -463,11 +478,12 @@ module nds_fabric #(
 	// An ARM9 access to the 3D registers waits while a posted word does
 	wire gx_hold = !dx_idle && !cpu && !addr[12] && (addr[11:10] != 2'd0 || addr[9:5] >= 5'h19);
 
-	logic [21:5] ul;  // the unit's source line
-	wire  [21:6] ul_p = ul[21:6] + 16'd1;
+	logic [23:5] ul;  // the unit's source line
+	wire  [23:6] ul_1 = ul[23:6] + 18'd1;
+	wire  [23:6] ul_p = {ul_1[23:22] & {2{dsi}}, ul_1[21:6]};
 
 	// the line after the unit's
-	wire  [21:4] uq = {ul[5] ? ul_p : ul[21:6], ~ul[5], 1'b0};
+	wire  [23:4] uq = {ul[5] ? ul_p : ul[23:6], ~ul[5], 1'b0};
 
 	typedef enum logic [1:0] { RA_IDLE, RA_MAIN, RA_FILL } ra_t;
 	ra_t ra_st;
@@ -475,19 +491,19 @@ module nds_fabric #(
 	// uln: how many lines the run still reaches. Read ahead the next line, or both of the next pair.
 	logic [1:0]  uln;
 	logic        ub0, ub1;
-	logic [21:5] uq1;
+	logic [23:5] uq1;
 	  assign uq1 = {ul_p, 1'b0};
 	always_comb begin
 		ub0 = 1'b0; ub1 = 1'b0;
 		for (int c = 2; c < NS; c++) begin
-			if (c[0]) ub0 |= !ul[5] && lb_v[c] && lb_tag[c][21:7] == ul[21:7] && ul[6] == (c > 3);
-			else ub1 |= lb_v[c] && lb_tag[c][21:7] == ul_p[21:7] && ul_p[6] == (c > 3);
+			if (c[0]) ub0 |= !ul[5] && lb_v[c] && lb_tag[c][23:7] == ul[23:7] && ul[6] == (c > 3);
+			else ub1 |= lb_v[c] && lb_tag[c][23:7] == ul_p[23:7] && ul_p[6] == (c > 3);
 		end
 		if (ul[5]) ub0 = ub1;
 	end
 	wire         rb_1 = uln != 2'd0 && !ub0;
 	wire         rb_2 = uln[1] && ub0 && uq[5] && !ub1;
-	wire  [21:5] rb_q = rb_1 ? uq[21:5] : uq1;
+	wire  [23:5] rb_q = rb_1 ? uq[23:5] : uq1;
 	wire         rb_n = rb_1 ? !uq[5] && uln[1] : uln == 2'd3;
 	logic        pw_v;
 	wire  wg_ra;
@@ -589,7 +605,7 @@ module nds_fabric #(
 				tgt_q <= tgt;
 				if (u_go) addr <= dm_dst;
 				if (u_go) begin
-					 ul <= addr[21:5]; we <= 1'b1; ugw <= ugx; u <= 1'b0;
+					 ul <= ram_a[23:5]; we <= 1'b1; ugw <= ugx; u <= 1'b0;
 
 					be <= dm_size32 ? 4'hF : dm_dst[1] ? 4'b1100 : 4'b0011;
 
@@ -613,7 +629,7 @@ module nds_fabric #(
 							st <= S_DONE;
 							if (u) st <= S_GO;
 							else if (u) begin
-								 ul <= addr[21:5];  we <= 1'b1; ugw <= ugx; u <= 1'b0; st <= S_GO;
+								 ul <= ram_a[23:5];  we <= 1'b1; ugw <= ugx; u <= 1'b0; st <= S_GO;
 								be <= dm_size32 ? 4'hF : dm_dst[1] ? 4'b1100 : 4'b0011;
 
 								wdata <= dm_size32 ? lb_q : {lb_h, lb_h};
@@ -623,7 +639,7 @@ module nds_fabric #(
 							st <= S_MAIN;
 						end
 					end
-					T_SWRAM, T_WRAM7: st <= drop_w9 ? S_DONE : S_FR;
+					T_SWRAM, T_WRAM7, T_XRAM: st <= drop_w9 ? S_DONE : S_FR;
 					T_BIOS7, T_BIOS9: st <= we ? S_DONE : S_FR;
 					T_BOOT: st <= we && !bt_w ? S_DONE : S_FR;
 					T_PAL: st <= we ? S_DONE : S_RAM;
@@ -634,7 +650,7 @@ module nds_fabric #(
 
 					T_VRAM: st <= drop_w9 ? S_DONE : (vrp_go && vr_wack) ? S_DONE : S_WAIT;
 
-					T_GBA: st <= cpu == gb_own7 ? S_WAIT : S_DONE;
+					T_GBA: st <= cpu == (gb_own7 || dsi) ? S_WAIT : S_DONE;
 					default: st <= S_DONE;  // S_DONE
 				endcase
 			end
@@ -652,10 +668,10 @@ module nds_fabric #(
 				if (fw == 3'd7) st <= S_DONE;
 			end else if (mr_rvalid) begin
 				if (d_line ? fw == 3'd7 : fw[1:0] == 2'd3) begin
-					lb_v[ci] <= 1'b1; lb_tag[ci] <= {addr[21:5], !d_line && addr[4]};
+					lb_v[ci] <= 1'b1; lb_tag[ci] <= {ram_a[23:5], !d_line && addr[4]};
 					st <= S_DONE;
 					if (u && dm_size32) begin
-						 ul <= addr[21:5]; addr <= dm_dst; we <= 1'b1; be <= 4'hF; ugw <= ugx; u <= 1'b0; st <= S_GO;
+						 ul <= ram_a[23:5]; addr <= dm_dst; we <= 1'b1; be <= 4'hF; ugw <= ugx; u <= 1'b0; st <= S_GO;
 						wdata <= f_this ? mr_rdata : rdata;
 					end
 				end
@@ -673,7 +689,7 @@ module nds_fabric #(
 			S_FR: if (fr_done) st <= tgt_q == T_IO ? S_IDLE : S_DONE;
 			default:
 				if (u) begin
-					 ul <= addr[21:5]; we <= 1'b1; ugw <= ugx; u <= 1'b0; st <= S_GO;
+					 ul <= ram_a[23:5]; we <= 1'b1; ugw <= ugx; u <= 1'b0; st <= S_GO;
 					addr <= dm_dst;
 					be <= dm_size32 ? 4'hF : dm_dst[1] ? 4'b1100 : 4'b0011;
 
@@ -703,7 +719,7 @@ module nds_fabric #(
 			end
 			if (ra_fill && mr_rvalid && fw == 3'd7) begin
 				ra_h <= 1'b1;
-				lb_v[3'd2 + {1'b0, ra_s}] <= 1'b1; lb_tag[3'd2 + {1'b0, ra_s}] <= {raq[21:7], ra_s, 1'b0};
+				lb_v[3'd2 + {1'b0, ra_s}] <= 1'b1; lb_tag[3'd2 + {1'b0, ra_s}] <= {raq[23:7], ra_s, 1'b0};
 			end
 		end
 		// A write by the sound side path drops the line buffers holding it
@@ -794,12 +810,12 @@ module nds_fabric #(
 	// A DMA write to main RAM is acked once its word is taken, and goes out on its own. Consecutive units are
 	// gathered by halfword into a two-half buffer and go out as a 32-byte (or 16-byte) block; the other half
 	// takes the next units meanwhile.
-	logic [21:2] pw_a;
+	logic [23:2] pw_a;
 	logic [3:0]  pw_be;
 	logic [31:0] pw_d;
 	logic        gb, pw_b8, pw_g;  // half being gathered; going out as a block; going out from the buffer
 	logic [4:0]  gn;  // halfwords gathered
-	logic [21:5] gt;  // the line being gathered
+	logic [23:5] gt;  // the line being gathered
 	logic [3:0]  gi;  // clocks since the last unit gathered
 	logic [2:0]  pw_n;  // last word to go out
 	logic        pw_hl;  // the last word: only its low half
@@ -817,13 +833,13 @@ module nds_fabric #(
 	wire  gd7    = mst == 2'd2 && be == 4'hF;
 
 	wire  gd     = st == S_GO && tgt == T_MAIN && we && !blk && !gx_rel && (mst == 2'd0 || gd9 || gd7);
-	wire  g_nx   = gn != 5'd0 && addr[21:1] == {gt, gn[3:0]} && !(gn[0] && be == 4'hF);
+	wire  g_nx   = gn != 5'd0 && {ram_a, addr[1]} == {gt, gn[3:0]} && !(gn[0] && be == 4'hF);
 	wire  g_sa   = addr[3:1] == 3'd0;
 	wire  g_st   = gn == 5'd0 && g_sa;
 	wire  g_end  = addr[4:2] == 3'd7 && be[3];
 	assign wg_take = gd && (g_nx || g_st) && sd_st == SD_IDLE && ra_st == RA_IDLE && !(g_end && pw_v);
 
-	wire  g_hit  = addr[21:5] == gt;
+	wire  g_hit  = ram_a[23:5] == gt;
 
 	assign wg_wait = gn != 5'd0 && st == S_GO && tgt == T_MAIN && (gd && (mst == 2'd0 || g_sa) || g_hit);
 
@@ -832,12 +848,12 @@ module nds_fabric #(
 		u_hit = 1'b0;
 		for (int c = 2; c < NS; c++)
 
-			u_hit |= lb_v[c] && lb_tag[c][21:7] == addr[21:7] && addr[6:5] == 2'(c - 2);
+			u_hit |= lb_v[c] && lb_tag[c][23:7] == ram_a[23:7] && addr[6:5] == 2'(c - 2);
 	end
 
 	assign u_go = u && !we && tgt == T_MAIN && !pw_v && !(gn != 5'd0 && g_hit) && u_hit;
 
-	assign wg_ra = gn != 5'd0 && (rb_q[21:6] == gt[21:6]);
+	assign wg_ra = gn != 5'd0 && (rb_q[23:6] == gt[23:6]);
 
 	assign wg_sn = gn != 5'd0;
 
@@ -871,7 +887,7 @@ module nds_fabric #(
 	always_ff @(posedge clk) begin
 		if (rst) begin gn <= 5'd0; gb <= 1'b0; gi <= 4'd0; gt <= '0; ghi <= 1'b0; end
 		else begin
-			if (wg_take) begin gt <= addr[21:5]; gn <= g_end ? 5'd0 : {1'b0, addr[4:2], 1'b0} + (be[3] ? 5'd2 : 5'd1); end
+			if (wg_take) begin gt <= ram_a[23:5]; gn <= g_end ? 5'd0 : {1'b0, addr[4:2], 1'b0} + (be[3] ? 5'd2 : 5'd1); end
 			else if (g_part) gn <= 5'd0;
 			if (wg_take && gn == 5'd0) ghi <= addr[4];
 			if (g_full || g_part) gb <= !gb;
@@ -903,7 +919,7 @@ module nds_fabric #(
 
 		// Which words of the gathered line go. Loaded while nothing is posted, which keeps the late gather
 		// condition off their enable.
-		if (!pw_v) begin pw_a <= gn != 5'd0 ? {gt, ghi, 2'd0} : addr[21:2]; pw_g <= gn != 5'd0; pw_be <= be;  end
+		if (!pw_v) begin pw_a <= gn != 5'd0 ? {gt, ghi, 2'd0} : ram_a; pw_g <= gn != 5'd0; pw_be <= be;  end
 
 		if (pw_b8 && pw_on && mr_ack) begin pw_v <= pw_mo; if (pw_mo) begin pw_b8 <= 1'b0; pw_mo <= 1'b0; end end
 	end
@@ -945,7 +961,7 @@ module nds_fabric #(
 		a9_due  <= a9_due - 6'(a9_due != 6'd0) + (a9_on && st == S_GO && !io_go2 && we ? a9_clks : 6'd0);
 		a9_wok  <= ss_mode || a9_due <= 6'd3;
 
-		a9_lb   <= !a9_addr[25] || lb_v[0] && lb_tag[0] == a9_addr[21:4];  // (or palette: as soon)
+		a9_lb   <= !a9_addr[25] || lb_v[0] && lb_tag[0] == {a9_addr[23:22] & {2{dsi}}, a9_addr[21:4]};  // (or palette: as soon)
 		a9_seen <= a9_req && !a9_we && a9_wok && !a9_on;
 		a9_left <= !a9_seen && !a9_on ? a9_net[5:0] & {6{!a9_net[6]}} : a9_left - 6'(a9_left != 6'd0);
 		a9_rok  <= ss_mode || a9_seen && a9_left <= (a9_n8 ? LAT_LINE : a9_lb ? LAT_HIT : LAT_MISS);
@@ -964,7 +980,7 @@ module nds_fabric #(
 	wire dm_rv = dm_src[31:24] == 8'h06, dm_wv = dm_dst[31:24] == 8'h06;
 	wire dm_w  = dm_size32 && !dm_pair;
 	wire dm_3  = dm_w && (dm_wv || dm_dst[31:24] == 8'h05);
-	wire dm_fl = dm_we && !dm_cpu && dm_src[31:4] == 28'h040000E;  // a fill: write after write
+	wire dm_fl = dm_we && !dm_cpu && (dm_src[31:4] == 28'h040000E || dsi && dm_src[31:8] == 24'h040041);  // a fill: write after write
 	wire [4:0] pace1 = dm_mm ? (dm_w ? 5'd18 : 5'd16) : dm_rv && dm_wv ? (dm_w ? 5'd10 : 5'd6)
 					 : dm_w && dm_rv && dm_wm ? 5'd8 : dm_3 || (dm_w && dm_wm) ? 5'd6 : 5'd4;
 	wire [4:0] pace  = dm_pair ? {pace1[3:0], 1'b0} : pace1;
@@ -1049,7 +1065,7 @@ module nds_fabric #(
 	assign vr_wdata = wdata;
 
 	assign gb_req   = st == S_WAIT && tgt_q == T_GBA;
-	assign gb_addr  = addr[25:0];
+	assign gb_addr  = addr[27:0];
 
 	// (no S_MAIN while a word is posted)
 	wire pw_m = pw_on;
@@ -1059,7 +1075,7 @@ module nds_fabric #(
 	assign mr_w4    = pw_m && pw_b8 && pw_w4;
 	assign mr_req   = st == S_MAIN || sd_st == SD_MAIN || ra_st == RA_MAIN || pw_m;
 	assign mr_we    = sd_on ? sn_we : pw_m || !ra_on && we;
-	assign mr_addr  = sd_on ? sn_addr[21:2] : ra_on ? {{raq, 1'b0}, 2'b00} : pw_m ? (pw_b8 ? {pw_a[21:5], pw_hb, 2'd0} : pw_a) : (d_line && !we) ? {addr[21:5], 3'd0} : addr[21:2];
+	assign mr_addr  = sd_on ? ram_s : ra_on ? {{raq, 1'b0}, 2'b00} : pw_m ? (pw_b8 ? {pw_a[23:5], pw_hb, 2'd0} : pw_a) : (d_line && !we) ? {ram_a[23:5], 3'd0} : ram_a;
 	assign mr_be    = sd_on || ra_on ? 4'hF : pw_m ? pw_bm : be;
 	assign mr_wdata = sd_on ? sn_wdata : pw_m ? pw_dm : wdata;
 
