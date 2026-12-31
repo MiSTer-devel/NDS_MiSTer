@@ -4,7 +4,7 @@
 //
 //   D-pad  moves the cursor      A  touches              X       closes the lid
 //                                B  blows                Y       Swap Screen
-//                                                        Select  Screen Mode
+//                                                        Select  Cycle Layout
 //
 // One stick is a second D-pad. The cursor lives on the DS's lower screen; the other stick and a mouse move
 // it too. The Touch button, a mouse button and Alt + A put the pen down. With the lower screen hidden there is
@@ -16,7 +16,7 @@ module nds_controls (
 	input  logic        rst,
 	input  logic        frame,       // one clock per frame
 	input  logic [31:0] joy,         // right left down up A B X Y L R Select Start, then the core's own:
-	                                 // Touch, Swap Screen, Screen Mode, Alt
+	                                 // Touch, Swap Screen, Cycle Layout, Alt
 	input  logic [15:0] stick,       // for the cursor: {Y, X}, signed, down and right are positive
 	input  logic [15:0] stick_pad,   // as a D-pad
 	input  logic [ 1:0] turn,        // the picture: 1 turned left, 2 right
@@ -26,7 +26,11 @@ module nds_controls (
 	input  logic        set_lower,   // menu: the lower screen is the primary one
 	input  logic        set_center,  // menu: the cursor goes back to the middle with the stick
 	input  logic [ 2:0] set_range,   // menu: how far it goes then: 100, 125, 150, 175, 200 %
+	output logic        change,      // cycle or a choice in the menu, not Swap / Peek
 	output logic        toggle,
+	output logic        stacked,
+	output logic        sizes,
+	output logic        reverse,
 	output logic        lower,       // left, or shown in toggle mode, or the large one
 	output logic [11:0] keys,        // the DS's: A B Select Start Right Left Up Down R L X Y
 	output logic        lid,
@@ -66,18 +70,27 @@ module nds_controls (
 	// Count a press at once. A trigger has to stay up for five frames before the next one.
 	localparam logic [2:0] UP = 3'd5;
 	logic [ 2:0] up_swap, up_mode;  // frames still to go
-	logic        flip_mode, flip_scr;
 	wire  [ 3:0] settings = {set_mode, set_sizes, set_lower};
 	logic [ 3:0] set_q;
+	// Two views of each layout, the chosen screen first. Bit 0 swaps the screens.
+	//   0,1 side by side and stacked    2,3 the same in two sizes    4,5 large on the other side
+	//   6   single                     7   HDMI + analog, outside the cycle
+	wire  [ 2:0] start = {set_mode[1], set_mode[1] || set_sizes, set_mode[0]};
+	logic [ 3:0] view;
 	localparam logic [4:0] PEEK = 5'd25;  // a third of a second and UP
 	logic [ 4:0] held;  // from 1 at the press to PEEK, 0 when there is no swap to undo
 	wire         seen = !toggle || lower;  // the lower screen shows
 
-	assign toggle = (set_mode == 2'd2) ^ flip_mode;
-	assign lower  = set_lower ^ flip_scr;
-	assign lid    = extra[6];
-	assign blow   = extra[5];
-	assign keys   = {game[7], game[6], game[8], game[9], game[2], game[3], game[1], game[0], game[11], game[10], game[5], game[4]};
+	wire         cycle = mode && up_mode == 3'd0;
+	assign change  = cycle || set_q != settings;
+	assign toggle  = view[3:1] == 3'd6;
+	assign stacked = view[1];
+	assign sizes   = view[3] ^ view[2];
+	assign reverse = view[3] && !view[2];
+	assign lower   = set_lower ^ view[0];
+	assign lid     = extra[6];
+	assign blow    = extra[5];
+	assign keys    = {game[7], game[6], game[8], game[9], game[2], game[3], game[1], game[0], game[11], game[10], game[5], game[4]};
 
 	// ---- cursor: position in 1/16 pixel
 	logic [11:0] px, py;
@@ -144,16 +157,24 @@ module nds_controls (
 		if (mode) up_mode <= UP;
 		else if (frame && up_mode != 3'd0) up_mode <= up_mode - 3'd1;
 		if (swap && up_swap == 3'd0) begin
-			flip_scr <= !flip_scr;
-			held     <= 5'd1;
+			view[0] <= !view[0];
+			held    <= 5'd1;
 		end else if (frame && !swap && up_swap == 3'd1) begin
-			if (held == PEEK) flip_scr <= !flip_scr;
+			if (held == PEEK) view[0] <= !view[0];
 			held <= 5'd0;
 		end else if (frame && held != 5'd0 && held != PEEK) held <= held + 5'd1;
-		if (mode && up_mode == 3'd0) {flip_mode, flip_scr, held} <= {!flip_mode, 6'd0};
+		if (cycle) begin
+			// With two displays, switch between separate screens and the same one on both.
+			if (set_mode == 2'd3) view <= {2'b11, !view[1], 1'b0};
+			else view <= view == 4'd13 ? 4'd0 : view + 4'd1;
+			held <= 5'd0;
+		end
 		// a change in the menu wins over the buttons
 		set_q <= settings;
-		if (set_q != settings) {flip_mode, flip_scr, held} <= 7'd0;
+		if (rst || set_q != settings) begin
+			view <= {start, 1'b0};
+			held <= 5'd0;
+		end
 		if (frame) begin
 			px <= move(px, sx, MAX_X);
 			py <= move(py, sy, MAX_Y);
@@ -172,8 +193,7 @@ module nds_controls (
 			show  <= 8'd180;
 		end
 		if (rst) begin
-			{flip_mode, flip_scr, m_btn} <= 3'd0;
-			held                         <= 5'd0;
+			m_btn                        <= 1'b0;
 			up_swap                      <= swap ? UP : 3'd0;
 			up_mode                      <= mode ? UP : 3'd0;
 			taken                        <= 12'd0;

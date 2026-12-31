@@ -71,7 +71,7 @@ localparam CONF_STR = {
 	"O[25],Lid,Open,Closed;",
 	"-;",
 	"R[0],Reset;",
-	"J1,A,B,X,Y,L,R,Select,Start,Touch,Swap / Peek,Toggle Single Screen,Modifier;",
+	"J1,A,B,X,Y,L,R,Select,Start,Touch,Swap / Peek,Cycle Layout,Modifier;",
 	"jn,A,B,X,Y,L,R,Select,Start,R2,R3,L3,L2;",
 	"I,DS Menu needs boot0 + boot1.rom,",  // the notices in order: a comma ends one, 31 characters at most
 	"DS Menu needs boot1.vhd,",
@@ -226,7 +226,7 @@ wire  [1:0] sd_ba;
 wire        sd_ras_n, sd_cas_n, sd_we_n, sd_dq_oe;
 wire [15:0] sd_dq_o;
 reg  [15:0] sd_dq_i;
-wire        fb_on;
+wire        fb_on, fb_dark;
 wire  [9:0] one_w, one_h;
 wire  [6:0] gap = status[20] ? (status[19] ? 7'd96 : status[18] ? 7'd64 : 7'd48) : {2'b00, status[19:18], 3'd0};
 wire  [3:0] have;
@@ -247,6 +247,7 @@ nds_system nds
 	.set_toggle(status[2:1] == 2'd2),
 	.set_stack(status[2:1] == 2'd1),
 	.set_dual(status[2:1] == 2'd3),
+	.fb_blank(FB_FORCE_BLANK),
 	.doubler(|status[6:4] || forced_scandoubler),
 	.set_sizes(status[15]),
 	.set_turn(status[17:16]),
@@ -316,7 +317,7 @@ nds_system nds
 	.vb(vb),
 	.toggle(),
 	.fb_on(fb_on),
-	.fb_dark(FB_FORCE_BLANK),
+	.fb_dark(fb_dark),
 	.fb_base(FB_BASE),
 	.fb_w(FB_WIDTH),
 	.fb_h(FB_HEIGHT),
@@ -402,6 +403,14 @@ video_mixer #(.LINE_LENGTH(512), .GAMMA(1)) video_mixer
 
 // Stacked or turned screens, two sizes and a gap are a picture in DDR3 for HDMI (nds_layout). The analog output
 // always shows one screen, or both side by side.
+// Mask only whole output frames. The OSD is drawn afterwards.
+reg vbl_q, vbl_qq, blank = 0;
+always @(posedge clk_sys) begin
+	vbl_q  <= FB_VBL;
+	vbl_qq <= vbl_q;
+	if (vbl_q && !vbl_qq) blank <= fb_dark;
+end
+assign FB_FORCE_BLANK = blank;
 assign FB_EN     = fb_on;
 assign FB_FORMAT = 5'b00110;  // 32 bits: R, G, B, unused
 

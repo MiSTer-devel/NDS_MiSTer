@@ -18,9 +18,11 @@
 module nds_layout (
 	input  logic        clk,
 	input  logic        on,
+	input  logic        hold,       // wait for the output to go black before starting another picture
 	input  logic        one,        // one screen
 	input  logic        stacked,    // two: stacked, else side by side
 	input  logic        sizes,      // two: a large and a small one
+	input  logic        reverse,    // with two sizes: put the large one on the other side
 	input  logic        lower,      // the lower screen is the primary one: shown, left, or large
 	input  logic [ 1:0] turn,       // 1 left, 2 right
 	input  logic [ 6:0] gap,        // pixels between the screens, even
@@ -44,6 +46,7 @@ module nds_layout (
 	input  logic        wr_next,    // 8 bytes are taken
 	// the finished picture
 	output logic        fb_ready,
+	output logic        fb_sizes,
 	output logic [31:0] fb_base,
 	output logic [11:0] fb_w,
 	output logic [11:0] fb_h,
@@ -85,12 +88,13 @@ module nds_layout (
 		logic       one;
 		logic       stacked;
 		logic       sizes;
+		logic       reverse;
 		logic       lower;
 		logic [1:0] turn;
 		logic [6:0] gap;
 	} set_t;
 	set_t        now, set;  // the settings; those of the picture being drawn
-	assign now = '{one, stacked && !one, sizes && !one, lower, turn, one ? 7'd0 : gap};
+	assign now = '{one, stacked && !one, sizes && !one, reverse && sizes && !one, lower, turn, one ? 7'd0 : gap};
 	// where a screen's corner is, and the picture's size
 	logic        second;  // the lower screen is the second one (right, or below)
 	logic        big1, big2;  // the first and the second screen are large
@@ -99,8 +103,8 @@ module nds_layout (
 	logic        turned;
 	always_ff @(posedge clk) begin
 		turned <= set.turn != 2'd0;
-		if (set.one || (!set.stacked && set.turn == 2'd0)) second <= !set.lower;
-		else second <= (set.stacked || set.turn[0]) ^ (!set.sizes && set.lower);
+		if (set.one || (!set.stacked && set.turn == 2'd0)) second <= !set.lower ^ set.reverse;
+		else second <= (set.stacked || set.turn[0]) ^ (set.sizes ? set.reverse : set.lower);
 		w0     <= turned ? 10'd192 : 10'd256;
 		h0     <= turned ? 10'd256 : 10'd192;
 		big1   <= set.sizes && set.lower != second;
@@ -179,7 +183,7 @@ module nds_layout (
 				taken <= 1'b1;
 				ly    <= y;
 				{scr, rep, n, h} <= '0;
-				if (y == 8'd0) begin
+				if (y == 8'd0 && !hold) begin
 					set    <= now;
 					settle <= 4'd0;
 					s      <= S_NEW;
@@ -219,6 +223,7 @@ module nds_layout (
 								if (ly == 8'd191) begin
 									going     <= 1'b0;
 									fb_ready  <= 1'b1;
+									fb_sizes  <= set.sizes;
 									fb_base   <= {BASE, pic, 21'd0};
 									fb_w      <= {2'd0, pic_w};
 									fb_h      <= {2'd0, pic_h};
@@ -231,12 +236,17 @@ module nds_layout (
 				end
 			end
 		endcase
+		if (hold) begin
+			going    <= 1'b0;
+			fb_ready <= 1'b0;
+		end
 		if (!on) begin
 			s        <= S_WAIT;
 			pic      <= 2'd0;
 			clean    <= 3'd0;
 			going    <= 1'b0;
 			fb_ready <= 1'b0;
+			fb_sizes <= 1'b0;
 			fb_w     <= 12'd512;
 			fb_h     <= 12'd384;
 		end

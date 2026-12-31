@@ -47,12 +47,16 @@ The DS's buttons are mapped as usual, and the left stick is a second D-pad. Move
 | --- | --- |
 | Touch | puts the pen down |
 | Swap / Peek | Tap to swap the screens, show the other one or make it large. Hold to switch only until you let go. |
-| Toggle Single Screen | switches between one screen and the chosen layout. With *Single* it switches to *Side by Side* |
+| Cycle Layout | steps through 14 views, starting at the chosen layout. Release and press again for the next view |
 | Modifier + D-pad | moves the cursor |
 | Modifier + A | touches |
 | Modifier + B | blows into the microphone |
 | Modifier + X | closes the lid while held. *Lid* on the main page keeps it closed |
-| Modifier + Y, Modifier + Select | Swap / Peek, Toggle Single Screen |
+| Modifier + Y, Modifier + Select | Swap / Peek, Cycle Layout |
+
+Each layout shows the chosen primary screen first, then the other one. Cycle through equal screens side by side and stacked, the same two layouts with a large screen, both with the large screen on the other side, then one screen at a time. Changing *Screen Layout*, *Screen Sizes* or *Primary Screen* in the menu starts there again.
+
+With *HDMI+Analog*, *Cycle Layout* switches between a different screen on each display and the same screen on both.
 
 ## GBA slot
 

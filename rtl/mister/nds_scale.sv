@@ -10,15 +10,27 @@ module nds_scale (
 	output logic [11:0] w,        // 0 while the display is smaller than the picture
 	output logic [11:0] h
 );
-	logic [12:0] sum_w, sum_h;
+	// Keep the size of this picture until both multiples are ready.
+	logic        finding;
+	logic [ 9:0] dx, dy;
+	logic [11:0] sum_w, sum_h;
+	wire  [12:0] next_w = {1'b0, sum_w} + {3'd0, dx};
+	wire  [12:0] next_h = {1'b0, sum_h} + {3'd0, dy};
 	always_ff @(posedge clk)
 		if (frame) begin
-			w     <= sum_w[11:0] - {2'd0, one_w};
-			h     <= sum_h[11:0] - {2'd0, one_h};
-			sum_w <= {3'd0, one_w};
-			sum_h <= {3'd0, one_h};
-		end else if (sum_w <= {1'b0, hdmi_w} && sum_h <= {1'b0, hdmi_h}) begin
-			sum_w <= sum_w + {3'd0, one_w};
-			sum_h <= sum_h + {3'd0, one_h};
+			finding <= 1'b1;
+			dx      <= one_w;
+			dy      <= one_h;
+			sum_w   <= 12'd0;
+			sum_h   <= 12'd0;
+		end else if (finding) begin
+			if (next_w <= {1'b0, hdmi_w} && next_h <= {1'b0, hdmi_h}) begin
+				sum_w <= next_w[11:0];
+				sum_h <= next_h[11:0];
+			end else begin
+				finding <= 1'b0;
+				w       <= sum_w;
+				h       <= sum_h;
+			end
 		end
 endmodule

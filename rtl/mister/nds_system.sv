@@ -32,6 +32,7 @@ module nds_system #(
 	input  logic        set_stack,    // stacked, else side by side
 	input  logic        set_sizes,    // a large and a small screen
 	input  logic        set_dual,     // one screen on HDMI, the other on the analog output
+	input  logic        fb_blank,     // the scaler has gone black
 	input  logic        doubler,      // the framework's line doubler is on
 	input  logic [ 1:0] set_turn,     // the screens turned: 1 left, 2 right
 	input  logic        set_upright,  // but not D-pad and cursor
@@ -421,6 +422,7 @@ module nds_system #(
 
 	// ---------------------------------------------------------------- picture and controls
 	logic        px_valid, px_eng, disp_swap, frame, lower, cur_on, pen, lid, blow;
+	logic        stacked, sizes, reverse;
 	logic [ 7:0] px_line, px_x, cur_x, cur_y;
 	logic [17:0] px_rgb;
 	logic [11:0] keys;
@@ -436,6 +438,7 @@ module nds_system #(
 			sw_held[px_line[0]] <= disp_swap;
 		end
 	// one screen each: HDMI has the primary one
+	logic        change, pending, black;
 	wire         dual = set_dual && !toggle;
 	nds_video u_video (
 		.clk,
@@ -445,7 +448,7 @@ module nds_system #(
 		.px_x,
 		.px_rgb,
 		.disp_swap(px_swap),
-		.dark    (ds_rst),
+		.dark    (ds_rst || black),
 		.ds_go,
 		.frame,
 		.toggle  (toggle || dual),
@@ -478,7 +481,11 @@ module nds_system #(
 		.set_lower,
 		.set_center,
 		.set_range,
+		.change,
 		.toggle,
+		.stacked,
+		.sizes,
+		.reverse,
 		.lower,
 		.keys,
 		.lid,
@@ -489,21 +496,41 @@ module nds_system #(
 		.cur_on
 	);
 
-	logic        fb_ready, fb_req, fb_burst, fb_next;
+	logic        fb_ready, fb_req, fb_burst, fb_next, fb_sizes, single;
 	logic [28:0] fb_addr;
 	logic [63:0] fb_data;
+	// One black frame before changing paths. Give the scaler a frame with the finished picture
+	// before showing it. A page in DDR3 may need clearing first.
+	logic [ 8:0] turn_gap;
+	logic [ 1:0] settle;
+	wire         start = pending || change || turn_gap != {set_turn, set_gap};
+	// At 50 Hz the output may not have had its blanking interval yet. Wait at most one
+	// more frame, so direct video works without a scaler.
+	wire         wait_blank = black && !fb_blank && !settle[0];
 	always_ff @(posedge clk) begin
-		fb_on <= set_turn != 2'd0 || dual || ((set_stack || set_sizes || set_gap != 7'd0) && !toggle);
-		one_w <= !fb_on ? (toggle ? 10'd256 : 10'd512) : set_sizes && !toggle && !dual ? fb_w[10:1] : fb_w[9:0];
-		one_h <= !fb_on ? 10'd192 : set_sizes && !toggle && !dual ? fb_h[10:1] : fb_h[9:0];
+		turn_gap  <= {set_turn, set_gap};
+		pending   <= start && !frame;
+		if (frame) begin
+			black  <= start || wait_blank;
+			settle <= start ? 2'd0 : {settle[0], black || (fb_on && !fb_ready)};
+			if (!start && !wait_blank) begin
+				fb_on  <= set_turn != 2'd0 || dual || ((stacked || sizes || set_gap != 7'd0) && !toggle);
+				single <= toggle;
+			end
+		end
+		if (rst) {pending, black, settle, fb_on, single} <= '0;
+		one_w <= !fb_on ? (single ? 10'd256 : 10'd512) : fb_sizes ? fb_w[10:1] : fb_w[9:0];
+		one_h <= !fb_on ? 10'd192 : fb_sizes ? fb_h[10:1] : fb_h[9:0];
 	end
-	assign fb_dark = fb_on && (ds_rst || !fb_ready);  // (the framework blanks the other modes too)
+	assign fb_dark = pending || black || |settle || (fb_on && (ds_rst || !fb_ready));
 	nds_layout u_layout (
 		.clk,
 		.on       (fb_on && !rst),
+		.hold     (start || black),
 		.one      (toggle || dual),
-		.stacked  (set_stack),
-		.sizes    (set_sizes),
+		.stacked,
+		.sizes,
+		.reverse,
 		.lower,
 		.turn     (set_turn),
 		.gap      (set_gap),
@@ -523,6 +550,7 @@ module nds_system #(
 		.wr_data  (fb_data),
 		.wr_next  (fb_next),
 		.fb_ready,
+		.fb_sizes,
 		.fb_base,
 		.fb_w,
 		.fb_h,
