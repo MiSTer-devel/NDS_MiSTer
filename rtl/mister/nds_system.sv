@@ -396,6 +396,7 @@ module nds_system #(
 	end
 
 	logic [2:0] st_note;
+	logic       locked, lock_press;
 	logic       big_q, dsi_q;
 	logic       font_no, font_q;  // a DSi game opens the font, and there is none
 	logic       ask;  // whether the DS's menu has its files. A saved setting comes before them, so wait for a pause
@@ -403,6 +404,7 @@ module nds_system #(
 	// ---- why the DS does not start
 	always_ff @(posedge clk) begin
 		notice <= st_note > 3'd1 ? {1'b0, st_note} + 4'd1 : 4'd0;
+		if (lock_press) notice <= locked ? 4'd12 : 4'd11;
 		big_q  <= too_big;
 		if (too_big && !big_q) notice <= 4'd6;
 		else if (ask && &ask_n && set_menu) notice <= own_bios != 2'b11 ? 4'd1 : !fw_menu ? 4'd2 : 4'd0;
@@ -453,6 +455,7 @@ module nds_system #(
 		.lower   (lower ^ dual),
 		.cur_on  (cur_on && !ds_rst),
 		.cur_down(pen),
+		.cur_red (locked && pen),
 		.cur_x,
 		.cur_y,
 		.ce_pixel,
@@ -467,6 +470,7 @@ module nds_system #(
 	nds_controls u_controls (
 		.clk,
 		.rst,
+		.unlock   (ds_rst || st_note == 3'd2),
 		.frame,
 		.joy,
 		.stick,
@@ -484,6 +488,8 @@ module nds_system #(
 		.lid,
 		.blow,
 		.pen,
+		.locked,
+		.lock_press,
 		.cur_x,
 		.cur_y,
 		.cur_on
@@ -515,6 +521,7 @@ module nds_system #(
 		.disp_swap(px_swap),
 		.cur_on,
 		.cur_down (pen),
+		.cur_red  (locked && pen),
 		.cur_x,
 		.cur_y,
 		.wr_req   (fb_req),

@@ -4,16 +4,17 @@
 //
 //   D-pad  moves the cursor      A  touches              X       closes the lid
 //                                B  blows                Y       Swap Screen
-//                                                        Select  Screen Mode
+//   Touch  locks or releases the pen                     Select  Screen Mode
 //
 // One stick is a second D-pad. The cursor lives on the DS's lower screen; the other stick and a mouse move
-// it too. The Touch button, a mouse button and Alt + A put the pen down. With the lower screen hidden there is
-// no cursor and no touch. With Return to Center that stick's place is the cursor's, and the middle when it
-// is let go. A tap of Swap Screen stays; held, it shows the other screen until it is let go.
+// it too. The Touch button, a mouse button and Alt + A put the pen down. A locked pen stays down even with
+// the lower screen hidden. Hold Touch to lift it. With Return to Center the stick's place is the cursor's,
+// and the middle when it is let go. A tap of Swap Screen stays; held, it shows the other screen until it is let go.
 // When the picture is turned, D-pad and cursor turn with it: up stays up for the player.
 module nds_controls (
 	input  logic        clk,
 	input  logic        rst,
+	input  logic        unlock,      // the DS starts over or a state was restored
 	input  logic        frame,       // one clock per frame
 	input  logic [31:0] joy,         // right left down up A B X Y L R Select Start, then the core's own:
 	                                 // Touch, Swap Screen, Screen Mode, Alt
@@ -32,6 +33,8 @@ module nds_controls (
 	output logic        lid,
 	output logic        blow,
 	output logic        pen,
+	output logic        locked,
+	output logic        lock_press,  // one clock, before locked changes
 	output logic [ 7:0] cur_x,
 	output logic [ 7:0] cur_y,
 	output logic        cur_on
@@ -65,7 +68,7 @@ module nds_controls (
 	wire         mode = joy[14] || extra[10] || (joy[10] && taken[10]);
 	// Count a press at once. A trigger has to stay up for five frames before the next one.
 	localparam logic [2:0] UP = 3'd5;
-	logic [ 2:0] up_swap, up_mode;  // frames still to go
+	logic [ 2:0] up_swap, up_mode, up_touch;  // frames still to go
 	logic        flip_mode, flip_scr;
 	wire  [ 3:0] settings = {set_mode, set_sizes, set_lower};
 	logic [ 3:0] set_q;
@@ -82,7 +85,7 @@ module nds_controls (
 	// ---- cursor: position in 1/16 pixel
 	logic [11:0] px, py;
 	logic        m_t, m_btn;
-	logic [ 7:0] show;  // frames the cursor stays without moving
+	logic [ 7:0] show;  // frames the cursor stays on
 	function automatic logic [11:0] move(input logic [11:0] p, input logic signed [12:0] d, input logic [11:0] top);
 		logic signed [13:0] s;
 		s    = $signed({2'b00, p}) + 14'(d);
@@ -131,11 +134,14 @@ module nds_controls (
 		s     = 16'(d) + $signed({4'b0000, mid});
 		place = s < 0 ? 12'd0 : s > $signed({4'b0000, top}) ? top : s[11:0];
 	endfunction
-	wire               touch = joy[12] || m_btn || extra[4];
+	// Alt + Touch toggles the lock. Keep the press out of Touch even if Alt comes up first.
+	logic        lock_key;
+	assign lock_press = alt && joy[12] && up_touch == 3'd0 && !unlock && !rst;
+	wire         touch = joy[12] && !(up_touch == 3'd0 ? alt : lock_key);
 	assign cur_x  = px[11:4];
 	assign cur_y  = py[11:4];
-	assign cur_on = seen && show != 8'd0;
-	assign pen    = seen && touch;
+	assign cur_on = seen && (show != 8'd0 || (locked && touch));
+	assign pen    = locked ? !touch : seen && (touch || m_btn || extra[4]);
 	always_ff @(posedge clk) begin
 		taken  <= btn & (taken | extra);
 		kept   <= btn & ~taken & (kept | {12{!alt}});
@@ -143,6 +149,15 @@ module nds_controls (
 		else if (frame && up_swap != 3'd0) up_swap <= up_swap - 3'd1;
 		if (mode) up_mode <= UP;
 		else if (frame && up_mode != 3'd0) up_mode <= up_mode - 3'd1;
+		if (joy[12]) up_touch <= UP;
+		else if (frame && up_touch != 3'd0) up_touch <= up_touch - 3'd1;
+		if (up_touch == 3'd0) lock_key <= alt;
+		if (lock_press) locked <= !locked;
+		if (rst || unlock) begin
+			locked   <= 1'b0;
+			lock_key <= joy[12];
+			up_touch <= joy[12] ? UP : 3'd0;
+		end
 		if (swap && up_swap == 3'd0) begin
 			flip_scr <= !flip_scr;
 			held     <= 5'd1;
@@ -163,14 +178,16 @@ module nds_controls (
 				px <= place(cx, {8'd128, 4'd0}, MAX_X);
 				py <= place(cy, {8'd96, 4'd0}, MAX_Y);
 			end
-			if (sx != 13'sd0 || sy != 13'sd0 || push_on || touch || alt) show <= 8'd180;
+			if (!locked && (sx != 13'sd0 || sy != 13'sd0 || push_on || joy[12] || m_btn || alt)) show <= 8'd180;
 		end else if (m_t != mouse[24]) begin
 			m_t   <= mouse[24];
 			m_btn <= |mouse[1:0];  // a PlayStation touchpad clicks with the right button
 			px    <= move(px, mx, MAX_X);
 			py    <= move(py, my, MAX_Y);
-			show  <= 8'd180;
+			if (!locked) show <= 8'd180;
 		end
+		// Show the lock briefly. Aiming still moves the pen without bringing the cursor back.
+		if (lock_press) show <= locked ? 8'd180 : 8'd60;
 		if (rst) begin
 			{flip_mode, flip_scr, m_btn} <= 3'd0;
 			held                         <= 5'd0;

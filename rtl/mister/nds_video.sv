@@ -30,6 +30,7 @@ module nds_video (
 	input  logic        lower,      // side by side: the lower screen is left; toggle: it is the one shown
 	input  logic        cur_on,     // cursor on the lower screen
 	input  logic        cur_down,   // it touches
+	input  logic        cur_red,    // Touch Lock holds it down
 	input  logic [ 7:0] cur_x,
 	input  logic [ 7:0] cur_y,
 	output logic        ce_pixel,
@@ -116,9 +117,9 @@ module nds_video (
 		if (ce_d[2]) begin
 			hb <= !in_d[1];
 			vb <= v >= 9'd192;
-			r  <= dark ? 8'd0 : {rd_q[5:0], rd_q[5:4]} ^ {8{on_cur}};
-			g  <= dark ? 8'd0 : {rd_q[11:6], rd_q[11:10]} ^ {8{on_cur}};
-			b  <= dark ? 8'd0 : {rd_q[17:12], rd_q[17:16]} ^ {8{on_cur}};
+			r  <= dark ? 8'd0 : on_cur && cur_red ? 8'hFF : {rd_q[5:0], rd_q[5:4]} ^ {8{on_cur}};
+			g  <= dark || (on_cur && cur_red) ? 8'd0 : {rd_q[11:6], rd_q[11:10]} ^ {8{on_cur}};
+			b  <= dark || (on_cur && cur_red) ? 8'd0 : {rd_q[17:12], rd_q[17:16]} ^ {8{on_cur}};
 		end
 		hs <= h < 13'(HS_LEN);
 		if (h == 13'd0) vs <= v >= 9'(VS_AT) && v < 9'(VS_AT + 3);

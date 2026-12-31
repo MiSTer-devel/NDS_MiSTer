@@ -53,6 +53,10 @@ localparam CONF_STR = {
 	"P6-;",
 	"h3D3P6-,Turn on Return to Center;",
 	"h3D3P6-,to adjust Stick Range.;",
+	"P6-;",
+	"P6-,Modifier + Touch toggles;",
+	"P6-,Touch Lock. Hold Touch to;",
+	"P6-,lift the pen while locked.;",
 	"-;",
 	"P5,System;",
 	"P5-;",
@@ -82,7 +86,9 @@ localparam CONF_STR = {
 	"GBA games do not run,",
 	"Encrypted game: needs boot1.rom,",
 	"DSi games need 64 MB of SDRAM,",
-	"Needs the DSi font: boot2.rom;",
+	"Needs the DSi font: boot2.rom,",
+	"Touch locked,",
+	"Touch released;",
 	"v,1;",  // count up when options change their meaning: everyone's settings go back to the defaults
 	"V,v", `BUILD_DATE
 };

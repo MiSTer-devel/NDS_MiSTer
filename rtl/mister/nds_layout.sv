@@ -34,6 +34,7 @@ module nds_layout (
 	// cursor on the lower screen
 	input  logic        cur_on,
 	input  logic        cur_down,
+	input  logic        cur_red,
 	input  logic [ 7:0] cur_x,
 	input  logic [ 7:0] cur_y,
 	// DDR3: 8 bytes, or 16 times 8 bytes in a row
@@ -245,7 +246,7 @@ module nds_layout (
 	// ---------------------------------------------------------------- pixels to 8 bytes
 	wire         on_cur = p_cur && ((dx == 9'd4 && dy < 9'd9) || (dy == 9'd4 && dx < 9'd9) ||
 		(cur_down && dx > 9'd1 && dx < 9'd7 && dy > 9'd1 && dy < 9'd7)) && (cur_down || dx != 9'd4 || dy != 9'd4);
-	wire  [23:0] rgb = p.black ? 24'd0 :
+	wire  [23:0] rgb = p.black ? 24'd0 : on_cur && cur_red ? 24'h0000FF :
 		{rd_q[17:12], rd_q[17:16], rd_q[11:6], rd_q[11:10], rd_q[5:0], rd_q[5:4]} ^ {24{on_cur}};
 	logic [23:0] first;
 	logic        f_we;
