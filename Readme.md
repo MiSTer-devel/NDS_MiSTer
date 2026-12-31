@@ -45,7 +45,8 @@ The DS's buttons are mapped as usual, and the left stick is a second D-pad. Move
 
 | Button | Does |
 | --- | --- |
-| Touch | puts the pen down |
+| Touch | puts the pen down. While locked, hold to lift the pen and let go to put it down again |
+| Modifier + Touch | locks the pen down or releases it |
 | Swap / Peek | Tap to swap the screens, show the other one or make it large. Hold to switch only until you let go. |
 | Toggle Single Screen | switches between one screen and the chosen layout. With *Single* it switches to *Side by Side* |
 | Modifier + D-pad | moves the cursor |
@@ -53,6 +54,8 @@ The DS's buttons are mapped as usual, and the left stick is a second D-pad. Move
 | Modifier + B | blows into the microphone |
 | Modifier + X | closes the lid while held. *Lid* on the main page keeps it closed |
 | Modifier + Y, Modifier + Select | Swap / Peek, Toggle Single Screen |
+
+With Touch Lock the cursor shows in red for a second, then stays hidden as you aim. Hold Touch to see the cursor and move the pen without dragging. The pen still moves even when only the top screen is shown. Resetting the DS, loading a game or restoring a state clears the lock.
 
 ## GBA slot
 
