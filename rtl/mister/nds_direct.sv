@@ -26,7 +26,7 @@ module nds_direct (
 	output logic        hs, vs, hb, vb
 );
 	// Line 480 starts with nds_video's line 201, when the controls change the view.
-	// The OSD needs at least a quarter of the line active. Give narrow pictures
+	// The OSD needs at least a quarter of the line active. Give a single screen
 	// six clocks per pixel instead of two. Both divide the line exactly.
 	logic        narrow = 1'b0;
 	logic [ 2:0] phase = 3'd1;
@@ -48,14 +48,14 @@ module nds_direct (
 
 	// Hold the page for a frame. A page left over from HDMI may still be too tall.
 	wire         valid = on && ready && fb_h <= 12'd480;
-	logic        show, wide;
+	logic        show, wide = 1'b1;
 	logic [10:0] page;
 	logic [ 9:0] width = 10'd864, height = 10'd480, left, top;
 	always_ff @(posedge clk) begin
 		if (pixel && last && y == 10'd499) begin
 			show <= valid;
 			if (valid) begin
-				narrow <= (fb_w <= 12'd256);
+				narrow <= fb_stride[12] && (fb_w <= 12'd256);
 				wide   <= fb_stride[12];
 				page   <= fb_base[31:21];
 				width  <= fb_w[9:0];
@@ -108,14 +108,15 @@ module nds_direct (
 		.rdata(line_rd)
 	);
 
-	// Keep sync in the same place and report just the picture to the scaler.
+	// Stacked screens have a 2048-byte stride. Leave 256 black pixels on each side
+	// for the OSD. Keep them when it closes so the scaler sees the same width.
 	wire picture = !x[10] && col < width;
 	always_ff @(posedge clk) begin
 		ce_pixel <= pixel;
 		if (pixel) begin
 			hs <= narrow ? x >= 11'd294 && x < 11'd320 : x >= 11'd882 && x < 11'd960;
 			vs <= y >= 10'd490 && y < 10'd496;
-			hb <= !picture;
+			hb <= wide ? !picture : x < 11'd48 || x >= 11'd816;
 			vb <= y < top || y >= 10'd480 - top;
 			{r, g, b} <= '0;
 			if (good && picture) begin
