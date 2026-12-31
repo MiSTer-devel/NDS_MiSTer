@@ -7,7 +7,7 @@
 //   [0] running (trap falls)  [1] done  [2] error
 //   [3] save mode: the ARM9 sees the SRAM at 0x03800000, the program's window takes writes, register
 //       writes are not copied
-//   [7:4] 512 KiB page on the VRAM port (0: VRAM, 8-15: the 4 MiB state buffer)
+//   [7:4] 512 KiB page on the VRAM port (0: VRAM, 8-15 then 1-7: the state buffer)
 //   [14:8] page of the 3D register window  [15] hold the lid closed
 //   [27:16] with done: state size in 2 KiB pages
 // Read (rd_bits): [0] save asked  [1] load asked  [2] the DS sleeps  [3] trap  [4] running  [5] ctrap

@@ -23,8 +23,8 @@ module emu
 
 `include "build_id.v"
 localparam CONF_STR = {
-	"NDS;SS20F00000:410000;",
-	"FS1,NDS,Load Game,22800000;",
+	"NDS;SS20800000:600000;",
+	"FS1,NDS,Load Game,22E00000;",
 	"-;",
 	"d0R[10],Save State;",
 	"d0R[11],Load State;",

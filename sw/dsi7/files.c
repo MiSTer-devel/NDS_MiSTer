@@ -32,6 +32,7 @@ enum { OK = 0, FAILED = 1, NO_MORE = 3, UNSUPPORTED = 4, BAD_ARGUMENT = 5, NO_RO
 static MAIN_RAM FATFS volume[2];
 static MAIN_RAM FIL   file[FILES];  // open files. Several handles may have the same one: they share its length and data
 static struct { FIL *f; u32 here, rights; } handle[FILES];  // and have their own place and rights. f 0: free
+static MAIN_RAM TCHAR file_path[FILES][FF_MAX_LFN + 4];
 static MAIN_RAM DIR   dir[FILES];
 static MAIN_RAM FIL   other;   // for a moment, inside one command
 static u8    dir_used[FILES];
@@ -231,18 +232,36 @@ static FRESULT empty(FIL *f)
 static u32 write_out(void)  // all open files, also after an error; the first one counts
 {
 	u32 e = OK;
-	for (int i = 0; i < FILES; i++) if (handle[i].f) {
+	for (int i = 0; i < 2; i++) {  // the sector FatFs holds: after a command that failed it may still wait, in both FATs
+		FATFS *v = &volume[i];
+		if (!v->fs_type || !v->wflag) continue;
+		if (disk_write(i, v->win, v->winsect, 1)) { e = FAILED; continue; }
+		v->wflag = 0;
+		if (v->n_fats == 2 && v->winsect - v->fatbase < v->fsize) disk_write(i, v->win, v->winsect + v->fsize, 1);
+	}
+	for (int i = 0; i < FILES; i++) if (handle[i].f && handle[i].f->obj.fs) {
 		u32 this = done(f_sync(handle[i].f));
 		if (!e) e = this;
 	}
 	return e;
 }
 
-void files_write_out(void)
+// Forget all we know of the volumes, at the start and after a save state was loaded: what we have of the FAT and of the
+// open files is old then, and writing by it would damage the save. The files are opened anew by their names. One that
+// is gone (its obj.fs is 0) can only be closed, also when there is a new one of its name. An open folder has ended
+static void look_anew(void)
 {
-	take_slot();
-	write_out();
-	give_slot();
+	u32 open = 0;
+	STATE_LOADED = 0;
+	for (int v = 0; v < 2; v++) if (sectors[v]) f_mount(&volume[v], drive[v], 0);
+	for (int i = 0; i < FILES; i++) {
+		if (file[i].obj.fs && handles(&file[i], ~0u)) open |= 1u << i;
+		file[i].obj.fs = dir[i].obj.fs = 0;
+	}
+	// command() sets the handles' rights. A long and a short name may mean one file now: only the first gets it
+	for (int i = 0; i < FILES; i++) if (open >> i & 1 && !path_is_open(file_path[i])) f_open(&file[i], file_path[i], FA_READ);
+	// a new save only. If it is damaged the game learns that, and may format it
+	for (int v = 0; v < 2; v++) if (sectors[v] && blank((const u32 *)sector(v, 0))) format(v);
 }
 
 // Memory a request may name: only main RAM. Else a wrong address could reach the save, or our own work RAM
@@ -313,7 +332,7 @@ static u32 command(u8 *r)
 	case 8: case 14: case 22: p = path_of(r + 0x24, 0); break;
 	case 15: case 16: case 17: case 18: case 19: case 20: case 21: case 29:
 		if (h < FILES) f = handle[h].f;
-		if (!f) { if (c == 16 || c == 17) W(0x18) = ~0u; return BAD_ARGUMENT; }
+		if (!f || (!f->obj.fs && c != 15)) { if (c == 16 || c == 17) W(0x18) = ~0u; return f ? FAILED : BAD_ARGUMENT; }
 		p = path[0];
 		if (c != 16 && c != 17 && c != 18 && c != 21) break;
 		f->flag = (f->flag & ~(FA_READ | FA_WRITE)) | handle[h].rights;
@@ -325,10 +344,8 @@ static u32 command(u8 *r)
 	if (!p) return NOT_FOUND;
 
 	switch (c) {
-	case 0: case 3:  // mount, check
-		return OK;
-	case 1: case 5: case 25: case 26:  // unmount, write everything out, mount and unmount all
-		return write_out();
+	case 0: case 1: case 3: case 5: case 25: case 26:  // mount, unmount, check, write everything out, mount and unmount all
+		return OK;  // work() writes out after each command
 	case 2: case 30:  // format, erase
 		if ((i = drive_of(r + 0x10)) < 0) return NOT_FOUND;
 		if (c == 30 && i > 1) return DENIED;
@@ -374,7 +391,11 @@ static u32 command(u8 *r)
 	case 10: case 13: {  // rename
 		const TCHAR *to = path_of(r + 0x23C, 1);
 		if (!to) return NOT_FOUND;
-		return *p != *to || path_is_open(p) ? DENIED : done(f_rename(p, to));  // FatFs would stay on the first volume
+		if (*p != *to || path_is_open(p)) return DENIED;  // FatFs would stay on the first volume
+		e = f_rename(p, to);
+		// files in a renamed folder stay open, but have lost their path: after a save state is loaded they are gone
+		for (i = 0; i < FILES; i++) if (path_is_open(file_path[i]) != &file[i]) *file_path[i] = 0;
+		return done(e);
 	}
 	case 11:
 		e = f_mkdir(p);
@@ -387,6 +408,7 @@ static u32 command(u8 *r)
 		if ((e = f_open(f, p, rights | FA_OPEN_EXISTING))) return done(e);
 		FIL *there = already_open(f);
 		if (there) f = there;
+		else memcpy(file_path[f - file], p, sizeof *file_path);
 		if (w && handles(f, FA_WRITE)) return DENIED;
 		if (w && (e = empty(f))) return done(e);
 		handle[h].f = f; handle[h].here = 0; handle[h].rights = rights;
@@ -394,7 +416,7 @@ static u32 command(u8 *r)
 		return OK;
 	}
 	case 15:
-		if ((e = f_sync(f))) return done(e);  // it couldn't be written out: the game may try again
+		if (f->obj.fs && (e = f_sync(f))) return done(e);  // it couldn't be written out: the game may try again
 		handle[h].f = 0;
 		W(0x10) = 0;
 		return OK;
@@ -446,7 +468,8 @@ static u32 command(u8 *r)
 		FILINFO q;
 		i = W(0x10) - 1;
 		if ((u32)i >= FILES || !dir_used[i]) return BAD_ARGUMENT;
-		if (c == 23) { dir_used[i] = 0; W(0x10) = 0; return done(f_closedir(&dir[i])); }
+		if (c == 23) { dir_used[i] = 0; W(0x10) = 0; return OK; }
+		if (!dir[i].obj.fs) return NO_MORE;
 		if ((e = f_readdir(&dir[i], &q))) return done(e);
 		if (!q.fname[0]) return NO_MORE;
 		for (n = 0; n < 13; n++) if (!(r[0x14 + n] = q.altname[0] ? q.altname[n] : q.fname[n])) break;
@@ -461,7 +484,7 @@ static u32 command(u8 *r)
 			if (W(0x18) >= SECOND) return BAD_ARGUMENT;
 			if (!second[W(0x18)]) return ALREADY;
 			second[W(0x18)] = 0;
-			return write_out();
+			return OK;
 		}
 		for (n = 0; second[n]; ) if (++n == SECOND) return NO_ROOM;
 		i = name_of(r + 0x1C);
@@ -508,7 +531,13 @@ static void work(u32 unused)
 		u32 data = wanted[first];
 		u8 *r = (u8 *)(data << 5);
 		take_slot();
-		if (!copy.left) W(4) = W(0) == 0x80000000 ? names(r) : command(r);
+		if (!copy.left) {
+			STATE_BUSY = 1;  // before we look at STATE_LOADED
+			if (STATE_LOADED) look_anew();
+			u32 e = W(0) == 0x80000000 ? names(r) : command(r), written = write_out();  // so that a state misses nothing
+			W(4) = e ? e : written;
+			STATE_BUSY = 0;
+		}
 		u32 n = copy.left < PART ? copy.left : PART;
 		memcpy(copy.to, copy.from, n);
 		copy.to += n; copy.from += n;
@@ -548,6 +577,7 @@ void files_start(void)
 	*o++ = '/'; o = hex(o, *(const u32 *)(HEADER + 0x230));
 	memcpy(o, "/content/00000000.app", 22);
 
+	STATE_BUSY = 1;
 	u32 at = 0;
 	for (int v = 0; v < 2; v++) {
 		u32 n = *(const u32 *)(HEADER + 0x238 + 4 * v) / 512;
@@ -555,9 +585,8 @@ void files_start(void)
 		at += n;
 		if (!n || at > 2048) continue;  // more than the save chip holds
 		sectors[v] = n;
-		f_mount(&volume[v], drive[v], 0);
-		// a new save only. If it is damaged the game learns that, and may format it
-		if (blank((const u32 *)sector(v, 0))) format(v);
 	}
+	look_anew();
+	STATE_BUSY = 0;
 	serve(20, message);
 }

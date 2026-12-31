@@ -9,6 +9,11 @@ typedef volatile u8 vu8; typedef volatile u16 vu16; typedef volatile u32 vu32;
 #define R16(a) (*(vu16*)(a))
 #define R32(a) (*(vu32*)(a))
 #define IO 0x04000000u
+// With -DDSI: the program for DSi games, with their memories and without a card. Our ARM7 program (sw/dsi7) keeps two
+// words here: not 0 while it is at the game's save or the firmware; and 1 from us once a state is loaded, as its
+// view of the save's file system may then be an old one
+#define DSI7_BUSY   0x02F80000u
+#define DSI7_LOADED 0x02F80004u
 // nds_ss's control register
 #define CTL (IO + 0xF1C)
 #define C_RUN 1u
@@ -45,6 +50,12 @@ static inline u32 if_back(u32 v)
 struct regs { u32 r0_7[8], usr8_14[7], irq[3], svc[3], abt[3], und[3], pc, cpsr, ctl; };   // 30 words
 struct cpu { u16 tmr[4]; u32 dma[4]; u32 rxn, rx[16]; };
 
+#ifndef DSI
+enum { BUF = 0x400000 };            // the state's buffer
+#else
+enum { BUF = 0x5FF800 };            // (a slot is 6 MiB, with 8 bytes before)
+#endif
+
 struct ss
 {
     // the state's own part: saved, and loaded as a whole
@@ -67,6 +78,6 @@ struct ss
     vu32 rom7, aux7;          // the ARM7's ROMCTRL, and AUXSPICNT with EXMEMSTAT above it, at the last look
     u32 h[6];                       // the header as the DS read it
     vu32 game;                      // the running game's code
-    vu32 x[8];                      // the checksum after each 512 KiB of the buffer
+    vu32 x[(BUF + 0x7FFFF) >> 19];  // the checksum after each 512 KiB of the buffer
 };
 enum { GO_NONE, GO_SAVE, GO_LOAD };

@@ -5,7 +5,7 @@
 //   word 1  the state's size in words
 //   word 2  the state
 //
-// The program reaches the state through the DS's video memory port: 512 KiB pages 8 to 15 (vm_*, page), with
+// The program reaches the state through the DS's video memory port: 12 pages of 512 KiB (vm_*, page), with
 // posted writes on their own path (cw_*).
 module nds_states (
 	input  logic        clk,
@@ -24,12 +24,12 @@ module nds_states (
 	input  logic        sst_busy,
 	input  logic        sst_ok,
 	input  logic [11:0] pages,      // of 2 KiB
-	// the state's words: the DS's requests for pages 8 to 15, with this unit's own for the first two words
+	// the state's words: the DS's requests for its pages, with this unit's own for the first two words
 	input  logic        vm_req,
 	input  logic        vm_we,
 	input  logic        vm_blk,
 	input  logic        vm_half,
-	input  logic [ 2:0] page,
+	input  logic [ 3:0] page,
 	input  logic [18:2] vm_addr,
 	input  logic [ 3:0] vm_be,
 	input  logic [31:0] vm_wdata,
@@ -45,14 +45,14 @@ module nds_states (
 	output logic        dd_we,
 	output logic [ 2:0] dd_n,       // words less one: 0, 3 or 7
 	output logic [28:0] dd_base,    // 64-bit words
-	output logic [21:2] dd_addr,
+	output logic [22:2] dd_addr,
 	output logic [ 3:0] dd_be,
 	output logic [31:0] dd_wdata,
 	input  logic        dd_ack,
 	input  logic        dd_rvalid,
 	input  logic [31:0] dd_rdata
 );
-	localparam logic [28:0] SLOTS = 29'(32'h20F0_0000 >> 3);  // 0x410000 bytes each
+	localparam logic [28:0] SLOTS = 29'(32'h2080_0000 >> 3);  // 6 MiB each
 
 	typedef enum logic [2:0] {
 		S_IDLE,
@@ -67,14 +67,14 @@ module nds_states (
 	logic        is_load, own;  // own: this unit uses the port
 	logic [ 1:0] at;  // the slot asked for
 	logic [31:0] count;
-	logic [28:0] t;  // 8 s for the DS to get to it
+	logic [29:0] t;  // 16 s for the DS to do it
 	assign own      = s == S_COUNT || s == S_SIZE || s == S_PUT_SIZE || s == S_PUT_COUNT;
 	logic        rq, w;  // our request; which word
 	logic        cw_on;  // the port is the posted writes'; it changes hands only between two accesses
 	assign dd_req   = own ? rq : cw_on ? cw_req : vm_req;
 	assign dd_we    = own ? s == S_PUT_SIZE || s == S_PUT_COUNT : cw_on || vm_we;
 	assign dd_n     = own || cw_on || !vm_blk ? 3'd0 : vm_half ? 3'd3 : 3'd7;
-	assign dd_addr  = own ? {19'd0, w} : cw_on ? {page, cw_addr} : {page, vm_addr & {14'h3FFF, vm_blk ? {vm_half, 2'b00} : 3'b111}};
+	assign dd_addr  = own ? {20'd0, w} : cw_on ? {page, cw_addr} : {page, vm_addr & {14'h3FFF, vm_blk ? {vm_half, 2'b00} : 3'b111}};
 	assign dd_be    = own ? 4'hF : cw_on ? {{2{cw_he[1]}}, {2{cw_he[0]}}} : vm_be;
 	assign dd_wdata = own ? (w ? {11'd0, pages, 9'd0} : count) : cw_on ? cw_data : vm_wdata;
 	assign vm_ack   = !own && !cw_on && dd_ack;
@@ -89,8 +89,8 @@ module nds_states (
 		ss_gone <= 1'b0;
 		if (dd_ack || !dd_req) cw_on <= cw_req;
 		if (cw_ack) cw_n <= cw_n + 9'd1;
-		dd_base <= SLOTS + {8'd0, at, 19'd0} + {14'd0, at, 13'd0} + {28'd0, !own};
-		t       <= s == S_WAIT ? t + 29'd1 : 29'd0;
+		dd_base <= SLOTS + {8'd0, at, 19'd0} + {9'd0, at, 18'd0} + {28'd0, !own};
+		t       <= s == S_WAIT ? t + 30'd1 : 30'd0;
 		if (!own || got || put) ph <= 2'd0;
 		else if (ph < 2'd2 || (ph == 2'd2 && dd_ack)) ph <= ph + 2'd1;
 		if (dd_ack) rq <= 1'b0;

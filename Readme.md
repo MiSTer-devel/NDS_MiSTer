@@ -19,9 +19,9 @@ The built-in BIOS needs no files. *System → BIOS* on *Auto* uses the BIOS file
 
 Encrypted and decrypted dumps both work.
 
-DSi games that were sold as downloads (DSiWare) are picked like the others. They need a 64 MB SDRAM module or larger. Save states don't work with them, nor do games that need the camera.
+DSi games that were sold as downloads (DSiWare) are picked like the others. They need a 64 MB SDRAM module or larger. Games that need the camera don't work.
 
-Games up to 472 MB load directly. Full 512 MB files, such as Pokémon Black 2 and White 2, take about five minutes; a trimmed copy loads at once.
+Games up to 466 MB load directly. Full 512 MB files, such as Pokémon Black 2 and White 2, take about five minutes; a trimmed copy loads at once.
 
 ## Save states
 

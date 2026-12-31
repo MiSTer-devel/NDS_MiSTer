@@ -70,7 +70,7 @@ module nds_top #(
 	output logic        ss_prog,   // (clk) the save state program runs, or has finished
 	output logic        ss_took,   // (clk) the program holds the lid closed
 	output logic [11:0] ss_pages,  // (clk) state size in 2 KiB pages, stable after the answer
-	output logic [ 3:0] ss_page,   // (clk) 512 KiB page of the VRAM port's RAM: 0 VRAM, 8-15 state buffer
+	output logic [ 3:0] ss_page,   // (clk) 512 KiB page of the VRAM port's RAM: 0 VRAM, else state buffer (nds_ss)
 	// Controls
 	input  logic        lid,        // 1: closed
 	input  logic        blow,       // 1: blowing into the microphone
@@ -340,7 +340,7 @@ module nds_top #(
 	logic        post9;  // the ARM9's POSTFLG
 	logic        bios_lock;
 	logic        cart_k1;  // the card is still in its KEY1 start-up
-	logic        nand_save;  // a NAND card is on its save's side, which no save state keeps (nor a DSi's memories)
+	logic        nand_save;  // a NAND card is on its save's side, which no save state keeps
 
 	logic x7_req, x7_we, x7_done, x7_stores, x7_burst, fx_req, fx_we, fx_done, fr_inv;
 	logic [17:2] x7_addr, fr_inv_a;
@@ -553,9 +553,9 @@ module nds_top #(
 		.rd_bits(ss_rd),
 		.vbl    (line_start && vcount == 9'd192),
 		.wake7,
-		.k1     (cart_k1 || nand_save || dsi),
+		.k1     (cart_k1 || nand_save),
 		.off    (rs_pend),
-		.svw    (ss_svw || nand_save || dsi),
+		.svw    (ss_svw || nand_save),
 		.rn     (ss_rn),
 		.other  (ss_other),
 		.tsv    (ss_tsv),

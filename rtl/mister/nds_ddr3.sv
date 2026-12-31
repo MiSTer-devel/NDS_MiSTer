@@ -5,9 +5,10 @@
 //   0x20600000  3D line ring, 256 KiB (nds_top's rg_*)
 //   0x20640000  firmware, 256 KiB (sr_*, sr_sel 2)
 //   0x20680000  the font of DSi games, up to 1 MiB (cr_* with bits 30 and 29)
-//   0x20800000  three pictures for HDMI (nds_layout)
-//   0x20F00000  save states, 4 slots (nds_states)
-//   0x22800000  game card (cr_*), written there by Main itself; or by nds_system, if the file is too long for that
+//   0x20800000  save states, 4 slots (nds_states)
+//   0x22000000  not ours: Linux draws its screen there, 8 MiB
+//   0x22800000  three pictures for HDMI (nds_layout)
+//   0x22E00000  game card (cr_*), written there by Main itself; or by nds_system, if the file is too long for that
 //   0x3D000000  the save of a card with NAND, 16 MiB (cr_* with bit 30, im_* with im_nand), or of an 8 MiB chip (fs_*)
 //   0x3E000000  the GBA slot's game, up to 32 MiB (cr_* from 0x20000000 up), written like the card
 //
@@ -63,7 +64,7 @@ module nds_ddr3 (
 	input  logic        ss_we,
 	input  logic [ 2:0] ss_n,       // words less one
 	input  logic [28:0] ss_base,    // 64-bit words
-	input  logic [21:2] ss_addr,
+	input  logic [22:2] ss_addr,
 	input  logic [ 3:0] ss_be,
 	input  logic [31:0] ss_wdata,
 	output logic        ss_ack,
@@ -102,7 +103,7 @@ module nds_ddr3 (
 	output logic [ 7:0] DDRAM_BE,
 	output logic        DDRAM_WE
 );
-	localparam logic [28:0] OURS = 29'(32'h2060_0000 >> 3), CARD = 29'(32'h2280_0000 >> 3),
+	localparam logic [28:0] OURS = 29'(32'h2060_0000 >> 3), CARD = 29'(32'h22E0_0000 >> 3),
 		GBA = 29'(32'h3E00_0000 >> 3), NAND = 29'(32'h3D00_0000 >> 3), FONT = 29'(32'h2068_0000 >> 3);
 
 	typedef enum logic [2:0] {
@@ -241,7 +242,7 @@ module nds_ddr3 (
 			fw_busy        <= !fw_we;
 		end
 		if (go_ss) begin
-			DDRAM_ADDR     <= ss_base + {10'd0, ss_addr[21:3]};
+			DDRAM_ADDR     <= ss_base + {9'd0, ss_addr[22:3]};
 			DDRAM_BURSTCNT <= {6'd0, ss_n[2:1]} + 8'd1;
 			DDRAM_WE       <= ss_we;
 			DDRAM_DIN      <= {2{ss_wdata}};

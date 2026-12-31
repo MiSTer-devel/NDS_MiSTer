@@ -6,7 +6,7 @@
 //   index 0x40  ARM7 BIOS, 16 KiB (boot1.rom)    the same; boot3.rom is not ours
 //   index 0x80  the system font for DSi games (boot2.rom), up to 1 MiB, the same way into DDR3. Other cores have
 //               another file of this name; the DSi games' ARM7 program looks whether it is a font
-//   index 1     game; Main writes it straight into DDR3 at 0x22800000, or sends one that is too long for that
+//   index 1     game; Main writes it straight into DDR3 at 0x22E00000, or sends one that is too long for that
 //   index 5     GBA game for the second slot, likewise at 0x3E000000
 //   image 0     the game's save, mounted by Main with the game
 //   image 1     firmware, 128 or 256 KiB (boot1.vhd); a blank one gets default settings and keeps changes
@@ -148,7 +148,7 @@ module nds_system #(
 	// A file that does not fit into DDR3 as a whole, an untrimmed 512 MiB card, comes over the slow link. It is
 	// stored as far as there is room: up to the GBA slot's game, or over that if the card's used part (header, 0x80)
 	// is longer. The rest is padding, and reads FFh. ioctl_addr is too short to count it.
-	localparam logic [31:0] ROOM = 32'd472 << 20, ROOM_GBA = 32'd440 << 20;
+	localparam logic [31:0] ROOM = 32'd466 << 20, ROOM_GBA = 32'd434 << 20;
 	logic        ld_on;  // the game came that way
 	logic        ld_req;  // a word is on its way to DDR3
 	logic        ld_font;  // ... of the DSi games' font
@@ -532,11 +532,22 @@ module nds_system #(
 	// ---------------------------------------------------------------- the DS
 	logic        st_start, st_load, st_gone, st_ack, st_busy, st_ok, st_vm_ack, st_vm_rvalid, sd_vm_ack, sd_vm_rvalid;
 	logic [ 3:0] st_page;
+	// The video memory port leads to SDRAM or, for a save state's pages, to DDR3. Their answers take different times, and
+	// the DS counts on one after another: two at once would be one word less, and it would wait for ever. So the port
+	// changes sides only when no read is under way; the picture reads at any time.
+	logic [ 3:0] st_at;    // the page in use
+	logic        vm_out;   // a request shows, not taken yet
+	logic [ 7:0] vm_owed;  // words still to come
+	wire         st_on = st_at != 4'd0;
+	wire         st_turn = st_page != st_at;
+	wire         vm_go = vm_req && (vm_out || !st_turn);
+	assign vm_ack    = sd_vm_ack || st_vm_ack;
+	assign vm_rvalid = sd_vm_rvalid || st_vm_rvalid;
 	logic [11:0] st_pages;
 	logic        dd_ss_req, dd_ss_we, dd_ss_ack, dd_ss_rvalid;
 	logic [ 2:0] dd_ss_n;
 	logic [28:0] dd_ss_base;
-	logic [21:2] dd_ss_addr;
+	logic [22:2] dd_ss_addr;
 	logic [ 3:0] dd_ss_be;
 	logic [31:0] dd_ss_wdata, dd_ss_rdata;
 	logic        hi_req, hi_we, hi_sel;
@@ -727,8 +738,8 @@ module nds_system #(
 		.vm_addr,
 		.vm_be,
 		.vm_wdata,
-		.vm_ack     (sd_vm_ack || st_vm_ack),
-		.vm_rvalid  (sd_vm_rvalid || st_vm_rvalid),
+		.vm_ack,
+		.vm_rvalid,
 		.vm_rdata   (st_vm_rvalid ? dd_ss_rdata : vm_rdata),
 		.fr_req,
 		.fr_pre     (),
@@ -786,10 +797,20 @@ module nds_system #(
 	);
 
 	// ---------------------------------------------------------------- save states
+	always_ff @(posedge clk) begin
+		vm_out  <= vm_go && !vm_ack;
+		vm_owed <= vm_owed + (vm_go && vm_ack && !vm_we ? vm_blk ? vm_half ? 8'd4 : 8'd8 : 8'd1 : 8'd0) - {7'd0, vm_rvalid && vm_owed != 8'd0};  // (words may still come after a reset)
+		if (!vm_go && vm_owed == 8'd0) st_at <= st_page;
+		if (ds_rst) begin
+			vm_out  <= 1'b0;
+			vm_owed <= 8'd0;
+			st_at   <= 4'd0;
+		end
+	end
 	nds_states u_states (
 		.clk,
 		.rst      (ds_rst),
-		.run      (bs == B_RUN && have_game && !dsi_runs),  // (not a DSi's memories)
+		.run      (bs == B_RUN && have_game),
 		.save     (ss_save),
 		.load     (ss_restore),
 		.slot     (ss_slot),
@@ -801,17 +822,17 @@ module nds_system #(
 		.sst_busy (st_busy),
 		.sst_ok   (st_ok),
 		.pages    (st_pages),
-		.vm_req   (vm_req && st_page[3]),
+		.vm_req   (vm_go && st_on),
 		.vm_we,
 		.vm_blk,
 		.vm_half,
-		.page     (st_page[2:0]),
+		.page     (st_at[3] ? {1'b0, st_at[2:0]} : {1'b0, st_at[2:0]} + 4'd7),
 		.vm_addr  (vm_addr[18:2]),
 		.vm_be,
 		.vm_wdata,
 		.vm_ack   (st_vm_ack),
 		.vm_rvalid(st_vm_rvalid),
-		.cw_req   (cw_valid && st_page[3]),
+		.cw_req   (cw_valid && st_on && !st_turn),
 		.cw_addr  (cw_addr[16:0]),
 		.cw_data,
 		.cw_he,
@@ -853,7 +874,7 @@ module nds_system #(
 		.mr_wnext,
 		.mr_rvalid,
 		.mr_rdata,
-		.vm_req  (vm_req && !st_page[3]),
+		.vm_req  (vm_go && !st_on),
 		.vm_we,
 		.vm_blk,
 		.vm_half,
@@ -864,7 +885,7 @@ module nds_system #(
 		.vm_ack  (sd_vm_ack),
 		.vm_rvalid(sd_vm_rvalid),
 		.vm_rdata,
-		.cw_valid(cw_valid && !st_page[3]),
+		.cw_valid(cw_valid && !st_on && !st_turn),
 		.cw_addr (cw_addr[18:0]),
 		.cw_data,
 		.cw_he,
