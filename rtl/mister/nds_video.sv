@@ -14,13 +14,9 @@
 //   we show  |           |           | 0         | 1         |
 module nds_video (
 	input  logic        clk,
-	// the DS's pixels
-	input  logic        px_valid,
-	input  logic        px_eng,
-	input  logic [ 7:0] px_line,
-	input  logic [ 7:0] px_x,
-	input  logic [17:0] px_rgb,     // {B, G, R}
-	input  logic        disp_swap,  // engine A is the upper screen
+	// four lines of both screens, in the RAM shared with nds_direct
+	output logic [10:0] rd_a,
+	input  logic [17:0] rd_q,       // {B, G, R}
 	input  logic        dark,       // black, for a DS in reset
 	output logic        ds_go,      // one clock: a DS reset may end
 	output logic        frame,      // one clock per frame, below the picture
@@ -65,21 +61,6 @@ module nds_video (
 		// (a DS starts with its line 1)
 		ds_go <= v == 9'd261 && h == 13'd0;
 	end
-
-	// ---- four lines of both screens
-	logic [10:0] rd_a;
-	logic [17:0] rd_q;
-	gpu3d_ram #(
-		.W (18),
-		.AW(11)
-	) u_lines (
-		.clk,
-		.we   (px_valid),
-		.waddr({px_eng == disp_swap, px_line[1:0], px_x}),
-		.wdata(px_rgb),
-		.raddr(rd_a),
-		.rdata(rd_q)
-	);
 
 	// ---- pixels
 	logic [ 2:0] n = 3'd0;  // clocks left of this pixel

@@ -69,6 +69,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) m
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) mister/nds_ddr3.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) mister/nds_wram.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) mister/nds_video.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) mister/nds_direct.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) mister/nds_audio.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) mister/nds_controls.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) mister/nds_images.sv]

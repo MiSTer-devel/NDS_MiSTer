@@ -32,6 +32,7 @@ module nds_system #(
 	input  logic        set_stack,    // stacked, else side by side
 	input  logic        set_sizes,    // a large and a small screen
 	input  logic        set_dual,     // one screen on HDMI, the other on the analog output
+	input  logic        set_direct,   // Direct Video to a 31 kHz scaler
 	input  logic        doubler,      // the framework's line doubler is on
 	input  logic [ 1:0] set_turn,     // the screens turned: 1 left, 2 right
 	input  logic        set_upright,  // but not D-pad and cursor
@@ -100,6 +101,8 @@ module nds_system #(
 	output logic        vs,
 	output logic        hb,
 	output logic        vb,
+	output logic        direct,
+	output logic [27:0] direct_out,   // CE, HS, VS, DE, RGB
 	output logic        toggle,       // the shown mode, for the aspect ratio
 	output logic        fb_on,        // HDMI shows the picture in DDR3 (nds_layout)
 	output logic        fb_dark,      // ... or black
@@ -437,14 +440,12 @@ module nds_system #(
 		end
 	// one screen each: HDMI has the primary one
 	wire         dual = set_dual && !toggle;
+	logic [10:0] line_ra;
+	logic [17:0] line_rd;
 	nds_video u_video (
 		.clk,
-		.px_valid,
-		.px_eng,
-		.px_line,
-		.px_x,
-		.px_rgb,
-		.disp_swap(px_swap),
+		.rd_a    (line_ra),
+		.rd_q    (line_rd),
 		.dark    (ds_rst),
 		.ds_go,
 		.frame,
@@ -493,7 +494,9 @@ module nds_system #(
 	logic [28:0] fb_addr;
 	logic [63:0] fb_data;
 	always_ff @(posedge clk) begin
-		fb_on <= set_turn != 2'd0 || dual || ((set_stack || set_sizes || set_gap != 7'd0) && !toggle);
+		if (frame) direct <= set_direct;
+		if (rst) direct <= 1'b0;
+		fb_on <= direct || set_turn != 2'd0 || dual || ((set_stack || set_sizes || set_gap != 7'd0) && !toggle);
 		one_w <= !fb_on ? (toggle ? 10'd256 : 10'd512) : set_sizes && !toggle && !dual ? fb_w[10:1] : fb_w[9:0];
 		one_h <= !fb_on ? 10'd192 : set_sizes && !toggle && !dual ? fb_h[10:1] : fb_h[9:0];
 	end
@@ -528,6 +531,43 @@ module nds_system #(
 		.fb_h,
 		.fb_stride
 	);
+
+	// Direct Video bypasses the HDMI scaler. Read the same finished picture for an external one.
+	wire         ddr_rst = rst || (ds_rst && bs == B_RUN);
+	logic        dv_req, dv_ack, dv_valid;
+	logic [28:0] dv_addr;
+	logic [31:0] dv_data;
+	logic        dv_ce, dv_hs, dv_vs, dv_hb, dv_vb;
+	logic [ 7:0] dv_r, dv_g, dv_b;
+	nds_direct u_direct (
+		.clk,
+		.rst     (ddr_rst),
+		.on      (direct),
+		.ready   (fb_ready && !ds_rst),
+		.fb_base,
+		.fb_w,
+		.fb_h,
+		.fb_stride,
+		.dv_req,
+		.dv_addr,
+		.dv_ack,
+		.dv_valid,
+		.dv_data,
+		.line_we (px_valid),
+		.line_wa ({px_eng == px_swap, px_line[1:0], px_x}),
+		.line_wd (px_rgb),
+		.line_ra,
+		.line_rd,
+		.ce_pixel(dv_ce),
+		.r       (dv_r),
+		.g       (dv_g),
+		.b       (dv_b),
+		.hs      (dv_hs),
+		.vs      (dv_vs),
+		.hb      (dv_hb),
+		.vb      (dv_vb)
+	);
+	assign direct_out = {dv_ce, dv_hs, dv_vs, !(dv_hb || dv_vb), dv_r, dv_g, dv_b};
 
 	// ---------------------------------------------------------------- the DS
 	logic        st_start, st_load, st_gone, st_ack, st_busy, st_ok, st_vm_ack, st_vm_rvalid, sd_vm_ack, sd_vm_rvalid;
@@ -953,7 +993,7 @@ module nds_system #(
 
 	nds_ddr3 u_ddr3 (
 		.clk,
-		.rst      (rst || (ds_rst && bs == B_RUN)),
+		.rst      (ddr_rst),
 		.rg_wreq,
 		.rg_waddr (rg_waddr[15:0]),
 		.rg_wdata,
@@ -1020,6 +1060,11 @@ module nds_system #(
 		.fb_addr,
 		.fb_data,
 		.fb_next,
+		.dv_req,
+		.dv_addr,
+		.dv_ack,
+		.dv_valid,
+		.dv_data,
 		.DDRAM_BUSY,
 		.DDRAM_BURSTCNT,
 		.DDRAM_ADDR,
