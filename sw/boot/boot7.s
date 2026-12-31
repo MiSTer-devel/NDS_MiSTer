@@ -193,7 +193,14 @@ arm7_boot:
         bl      rtcset
         ldr     r12, =0x027FFE00        @ header copy (rtcset clobbers r12)
 
-        @ ---- the ARM7 binary (last: it may overwrite the scratch)
+        @ ---- all work RAM to 0: it has our scratch, what the last game left and, after power-up, this core's own
+        @ programs. NDSi Enhanced games crash if its end isn't 0
+        mov     r0, #0
+        ldr     r1, =0x037F8000
+        add     r2, r1, #0x18000
+        bl      regclr1
+
+        @ ---- the ARM7 binary
         ldr     r0, [r12, #0x30]
         ldr     r1, [r12, #0x38]
         ldr     r2, [r12, #0x3C]

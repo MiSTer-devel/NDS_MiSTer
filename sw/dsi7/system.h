@@ -47,7 +47,10 @@ void bios_bias(u32 level, u32 delay);  // what SWI 8 does: moves the sound's zer
 void take_slot(void);  // the GBA slot, where the game's file and the save are: hold it while you use them. Waits;
 void give_slot(void);  // not for interrupts
 
-void files_write_out(void);  // every open file, before the console sleeps or stops. From the main loop only
+// ---- save states. The core's program for them comes in between any two instructions. It replaces all RAM, but not the
+// save memory. So it waits while BUSY isn't 0, and sets LOADED to 1 after a load. Their place is fixed (dsi7.ld)
+#define STATE_BUSY   REG32(0x02F80000)
+#define STATE_LOADED REG32(0x02F80004)
 
 // ---- what a service has to offer: its start, called once with interrupts off, before the ARM9 is let go
 void clock_start(void);     // 5

@@ -16,7 +16,8 @@ typedef unsigned int u32;
 #define BIOS9    (PARTS + 0x6000)
 #define BIOS7    (PARTS + 0x7000)
 #define ARM7     (PARTS + 0xB000)
-#define ARM7_MAX 0xD000u
+#define ARM7_MAX 0xA800u
+#define STATES   (PARTS + 0x15800)        // the save states' program for DSi games
 
 #define ARM7_AT  0x02380000u              // the ARM7 program's place and entry in every one of these games
 #define HEADER   0x02FFE000u
@@ -154,6 +155,7 @@ u32 dsi_start(void)
 	if (end > ARM7_AT + ARM7_MAX && end < ARM7_AT + 0x80000) clear(ARM7_AT + ARM7_MAX, end + 15);
 	copy(WINDOW + 0x1C000, BIOS9, 0x1000);
 	copy(WINDOW + 0x18000, BIOS7, 0x4000);
+	copy(WINDOW + 0x24000, STATES, 0x2800);          // in the DS's place; a reset brings that one back
 
 	// ---- the switches of a DSi's parts, the work RAM's banks, no DMA
 	for (u32 r = 0x04004000; r < 0x04004200; r += 4) REG32(r) = 0;

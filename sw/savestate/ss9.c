@@ -12,7 +12,7 @@
 // in the ITCM, with the block at 0x4000 (the code runs from the window, through the instruction cache)
 #define HASH ((u16*)0x2000)
 #define BLOCK ((u8*)0x4000)
-enum { OFF_ITCM = 0x800, OFF_DTCM = 0x8800, OFF_STREAM = 0xC800, BUF = 0x400000 };
+enum { OFF_ITCM = 0x800, OFF_DTCM = 0x8800, OFF_STREAM = 0xC800 };
 #ifndef SS_LROM_MUT
 enum { LOAD_ROM = 0 };                  // a load does not look at the card's ROM transfer
 #else
@@ -23,6 +23,13 @@ enum { LOAD_ROM = 1 };
 #endif
 // frames until given up. After cfg[2] frames awake: the first with nothing under way
 enum { GIVE_UP = FRAMES_MAX };
+#ifndef DSI
+#define GAME R32(0x023FFE0C)
+#define PAGE(p) (8 + ((p) >> 19))
+#else
+#define GAME R32(0x02FFFE0C)
+#define PAGE(p) ((p) >> 22 ? ((p) >> 19) - 7 : 8 + ((p) >> 19))   // 8 to 15, then 1 to 7
+#endif
 #define MAGIC 0x5353444Eu               // "NDSS"
 #define VERSION 3u                      // 2: IF in struct ss (a version 1 state loads with none pending)
                                         // 3: DISP_1DOT_DEPTH among the registers kept (before: its reset
@@ -63,7 +70,7 @@ static __attribute__((noinline)) void put(const u32* s, u32 words)
         u32 n = (0x80000 - (p & 0x7FFFF)) / 4;
         if (n > words) n = words;
         words -= n;
-        page(8 + (p >> 19));
+        page(PAGE(p));
         vu32* d = (vu32*)(LCDC + (p & 0x7FFFF));
         p += 4 * n;
         do { u32 w = *s++; *d++ = w; x = (x << 1 | x >> 31) ^ w; } while (--n);
@@ -79,7 +86,7 @@ static __attribute__((noinline)) void get(u32* d, u32 words)
         u32 n = (0x80000 - (p & 0x7FFFF)) / 4;
         if (n > words) n = words;
         words -= n;
-        page(8 + (p >> 19));
+        page(PAGE(p));
         const vu32* s = (const vu32*)(LCDC + (p & 0x7FFFF));
         p += 4 * n;
         do *d++ = *s++; while (--n);
@@ -95,7 +102,7 @@ static u32 check(u32 end)
     {
         u32 e = (p | 0x7FFFF) + 1;
         if (e > end) e = end;
-        page(8 + (p >> 19));
+        page(PAGE(p));
         const u32 *s = (const u32*)(LCDC + (p & 0x7FFFF)), *l = s + (e - p) / 4;
         vu32* r = &S->x[p >> 19];
         p = e;
@@ -107,13 +114,29 @@ static u32 check(u32 end)
     return x;
 }
 
+#ifdef DSI
+// a block, eight words at a time: 16 MB one by one would take seconds. Returns all its bits or'ed
+static u32 copy(const u32* s, u32* d)
+{
+    u32 n = BLK, any = 0;
+    __asm__ volatile("1: ldmia %0!, {r4-r11}\n stmia %1!, {r4-r11}\n orr r4, r4, r5\n orr r4, r4, r6\n orr r4, r4, r7\n"
+        "orr r4, r4, r8\n orr r4, r4, r9\n orr r4, r4, r10\n orr r4, r4, r11\n orr %3, %3, r4\n subs %2, %2, #32\n bne 1b"
+        : "+r"(s), "+r"(d), "+r"(n), "+r"(any) :: "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "cc", "memory");
+    return any;
+}
+#endif
+
 static u32 pack(u32 a, u32 bytes)
 {
     for (; bytes; bytes -= BLK, a += BLK)
     {
         u32 any = 0, *d = (u32*)BLOCK;
+#ifndef DSI
         const vu32* s = (const vu32*)a;
         for (u32 i = 0; i < BLK / 4; i++) any |= d[i] = s[i];
+#else
+        any = copy((const u32*)a, d);
+#endif
         u32 n = any ? lz_pack(BLOCK, (u8*)DTCM, BLK, HASH) : 0, h = !any ? 0 : n ? n : BLK;
         put(&h, 1);
         if (h) put(n ? (u32*)DTCM : d, (h + 3) / 4);
@@ -131,7 +154,11 @@ static u32 unpack(u32 a, u32 bytes)
         if (h == BLK) get(s, BLK / 4);
         else if (h) { get((u32*)DTCM, (h + 3) / 4); if (lz_unpack((u8*)DTCM, h, BLOCK)) return 1; }
         else for (u32 i = 0; i < BLK / 4; i++) s[i] = 0;
+#ifndef DSI
         for (u32 i = 0; i < BLK / 4; i++) d[i] = s[i];
+#else
+        copy(s, (u32*)d);
+#endif
     }
     return 0;
 }
@@ -147,8 +174,12 @@ static u32 fast(u32 (*f)(u32, u32), u32 a, u32 b)
 // the four memories of a state: main RAM, the SRAM's WRAM and kept registers, VRAM. Not 0: a damaged block
 static __attribute__((noinline, minsize)) u32 all(u32 (*f)(u32, u32))
 {
-    static const u32 t[8] = { 0x02000000, 0, SRAM, 0x18000, K9, 0x4000, LCDC, 0xA4000 };
-    for (u32 i = 0; i < 8; i += 2) if (fast(f, t[i], i ? t[i + 1] : cfg[1])) return 1;
+    static const u32 t[] = { 0x02000000, 0, SRAM, 0x18000, K9, 0x4000, LCDC, 0xA4000,
+#ifdef DSI
+        0x03700000, 0x80000,            // the extra work RAM
+#endif
+    };
+    for (u32 i = 0; i < sizeof t / 4; i += 2) if (fast(f, t[i], i ? t[i + 1] : cfg[1])) return 1;
     return 0;
 }
 
@@ -278,6 +309,9 @@ __attribute__((noinline, minsize)) static void gx_clear(void)     // (once a loa
 __attribute__((noinline, minsize, used)) u32 last9(u32 ok)
 {
     u32 c, a;
+#ifdef DSI
+    if (R32(CTL) & S_LOAD && ok & C_DONE) R16(IO + 0x204) = k16(0x204);
+#else
 #ifdef SS_ANS_MUT
     if (ok == C_DONE) for (; (c = R32(IO + 0x1A4)) >> 31;) if (c >> 23 & 1) (void)R32(0x04100010);
 #endif
@@ -296,6 +330,7 @@ __attribute__((noinline, minsize, used)) u32 last9(u32 ok)
         R16(IO + 0x1A0) = R16(a + 0x1A0); R32(IO + 0x1A8) = R32(a + 0x1A8); R32(IO + 0x1AC) = R32(a + 0x1AC);
         R16(IO + 0x204) = c;
     }
+#endif
     for (u32 i = 0; i < 4; i++)
     {
         a = 0xB0 + 12 * i; c = S->c9.dma[i];
@@ -306,6 +341,7 @@ __attribute__((noinline, minsize, used)) u32 last9(u32 ok)
     return ok;
 }
 
+#ifndef DSI
 // the card, if the ARM9's: no save command under way (busy, or the chip held selected) and, for a save, no
 // ROM transfer
 static u32 card9(u32 rom)
@@ -314,6 +350,19 @@ static u32 card9(u32 rom)
     return (R16(IO + 0x204) & 0x800) || !((rom && R32(IO + 0x1A4) >> 31) || (a & 0x80) || (a & 0x2040) == 0x2040);
 }
 
+#else
+// (no card) None of the DSi's own DMA channels runs: how far one got can't be read
+#define NDMA(i) (0x0400411C + 0x1C * (i))   // its control register
+static u32 card9(u32 rom)
+{
+    u32 on = 0;
+    (void)rom;
+    for (u32 i = 0; i < 4; i++) on |= R32(NDMA(i));
+    return !(on >> 31);
+}
+#endif
+
+#ifndef DSI
 // (a load) turn the save chip's write enable on: a state saved between a write enable and its write goes on,
 // also in a chip made new by a wake
 static void spi_b(u32 cnt, u32 v) { R16(IO + 0x1A0) = cnt; R16(IO + 0x1A2) = v; while (R16(IO + 0x1A0) & 0x80) ; }
@@ -324,6 +373,7 @@ static void save_wren(void)
     spi_b(0xA000, 6);
     R16(IO + 0x1A0) = 0;
 }
+#endif
 
 static u32 quiet(u32 slept, u32 n)
 {
@@ -403,7 +453,7 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
         struct head* h = (struct head*)S->h;
         S->step = 2;
         pos = 0; get(S->h, sizeof *h / 4);
-        ver = h->version; S->game = R32(0x023FFE0C);
+        ver = h->version; S->game = GAME;
         if (h->magic != MAGIC || ver - 1 > VERSION - 1 || h->bytes <= OFF_STREAM || h->bytes > BUF || (h->bytes & 31) ||
             h->main_bytes != cfg[1] || h->game != S->game ||                // another game's state: refused
             // the DS goes on as it was, as after a save
@@ -427,8 +477,12 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
             R32(a + 8) = 0; R32(a) = R32(a + 4) = IO + 0xE0; R32(a + 8) = 0x85400001;
             while (R32(a + 8) >> 31) ;
         }
+#ifndef DSI
         R16(IO + 0x204) = R16(IO + 0x204) & ~0x800;               // the card to the ARM9 (its block: last9)
-        save_wren(); gx_clear(); }
+        save_wren();
+#endif
+        gx_clear();
+    }
 
     // ---- the last block: palette, OAM, this program's record, the geometry engine's register file
     u32* m = (u32*)BLOCK;
@@ -440,11 +494,14 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
         cpw((u32*)S, m + 0x400, 0x200);
         for (u32 i = 0; i < 0x800; i++) m[0x600 + i] = i >= 0x260 && i < 0x278 ? 0 : gx(i);
         for (u32 i = 0xE00; i < 0x1000; i++) m[i] = 0;
+#ifdef DSI
+        for (u32 i = 0; i < 0x80; i++) m[0xE00 + i] = R32(0x04004000 + 4 * i);
+#endif
         u32 h = BLK;
         put(&h, 1); put(m, BLK / 4);
         ok = room;
         for (h = 0; pos & 31;) put(&h, 1);
-        struct head hd = { MAGIC, VERSION, pos, sum, R32(0x023FFE0C), cfg[1] };
+        struct head hd = { MAGIC, VERSION, pos, sum, GAME, cfg[1] };
         v = pos;
         if (ok) { pos = 0; put((u32*)&hd, sizeof hd / 4); }
         v = (v + 2047) >> 11;
@@ -457,8 +514,13 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
         get(&h, 1); get(m, BLK / 4);
         for (u32 i = 0; i < 0x200; i++) { R32(0x05000000 + 4 * i) = m[i]; R32(0x07000000 + 4 * i) = m[0x200 + i]; }
         cpw(m + 0x400, (u32*)S, __builtin_offsetof(struct ss, state_end) / 4);
+#ifndef DSI
         if (ver < 2) S->if9 = S->if7 = 0;
         if (ver < 3) R32(K9 + 0x610) = 0x7FFF;
+#else
+        for (u32 i = 0; i < 0x80; i++) R32(0x04004000 + 4 * i) = m[0xE00 + i];  // (their DMA was off)
+        if (ok) R32(DSI7_LOADED) = 1;
+#endif
         // (a FIFO with words in it is not empty: a send FIFO IRQ pending with them came from this program's
         // own reading at the save, and rises by itself when the game has read them)
         if (S->c7.rxn) S->if9 &= ~0x20000;

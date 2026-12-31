@@ -24,11 +24,15 @@ u32 main7(void)
     u32 st = R32(CTL), slept = st & S_SLEEP;
     // bit 0: the SPI bus (firmware, touch, power manager) idle; bit 1: the card, if the ARM7's, with no ROM
     // transfer and no save command under way (busy, or the chip held selected: AUXSPICNT bits 13 and 6)
+#ifndef DSI
     u32 a = R16(IO + 0x1A0);
     // bit 0 too: no transfer with the clock (0x138 bit 2, its chip select)
     S->quiet7 = !((R16(IO + 0x1C0) & 0x880) | (R16(IO + 0x138) & 4)) |
                 !((R16(IO + 0x204) & 0x800) && ((R32(IO + 0x1A4) >> 31 && !(st & S_LOAD)) || (a & 0x80) || (a & 0x2040) == 0x2040)) << 1;
     if (st & S_LOAD) { S->rom7 = R32(IO + 0x1A4); S->aux7 = a | R16(IO + 0x204) << 16; }
+#else
+    S->quiet7 = !((R16(IO + 0x1C0) & 0x880) | (R16(IO + 0x138) & 4)) | !R32(DSI7_BUSY) << 1;
+#endif
     S->in7 = 1;
     for (;;)
     {
@@ -68,6 +72,9 @@ u32 main7(void)
     // the registers back
     b16(0x304);
     b16(0x206);
+#ifdef DSI
+    b16(0x204);                         // how long the slot with the game's file takes
+#endif
     b16(0x134);
     R8(IO + 0x300) = *(vu8*)(SH + 0x300);
     if (S->go == GO_LOAD)

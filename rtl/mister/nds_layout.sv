@@ -49,7 +49,7 @@ module nds_layout (
 	output logic [11:0] fb_h,
 	output logic [13:0] fb_stride
 );
-	localparam logic [8:0] BASE = 9'(32'h2080_0000 >> 23);  // three pictures of 2 MiB
+	localparam logic [8:0] BASE = 9'(32'h2280_0000 >> 23);  // three pictures of 2 MiB
 
 	// ---------------------------------------------------------------- four lines of both screens
 	logic [10:0] rd_a;

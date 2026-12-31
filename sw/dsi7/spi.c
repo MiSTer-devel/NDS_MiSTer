@@ -188,7 +188,13 @@ static u32 flash_run(const u16 *p)
 	return OK;
 }
 
-static void flash_job(const u16 *p) { u32 result = flash_run(p); reply(p[0] >> 8, result); }
+static void flash_job(const u16 *p)
+{
+	STATE_BUSY = 1;
+	u32 result = flash_run(p);
+	STATE_BUSY = 0;
+	reply(p[0] >> 8, result);
+}
 
 static void settings_message(u32 data, u32 err)
 {
@@ -360,7 +366,6 @@ static void sound_on(void)
 
 static void switch_off(void)
 {
-	files_write_out();
 	lock();
 	send_answers();
 	sound_off();
@@ -373,7 +378,6 @@ static void sleep(u32 how, u32 keys)
 {
 	static const u8 interrupt[5] = {12, 7, 22, 20, 13};  // keys, clock, lid, DS card, GBA slot
 	u32 wake = 0, old, ie, power;
-	files_write_out();  // the console may be switched off while it sleeps
 	old = lock();
 	send_answers();
 	ie = IE;

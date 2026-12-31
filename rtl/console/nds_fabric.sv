@@ -223,9 +223,9 @@ module nds_fabric #(
 	wire [23:2] ram_d = ram(dm_src[23:2]);
 	wire [23:2] ram_s = ram(sn_addr[23:2]);
 
-	// The ARM9's byte writes to palette, VRAM and OAM are ignored
+	// The ARM9's byte writes to palette, VRAM and OAM are ignored. A DSi takes those to VRAM
 	wire byte_w   = be == 4'b0001 || be == 4'b0010 || be == 4'b0100 || be == 4'b1000;
-	wire drop_w9  = we && !cpu && mst != 2'd0 && byte_w && (tgt == T_PAL || tgt == T_OAM || tgt == T_VRAM);
+	wire drop_w9  = we && !cpu && mst != 2'd0 && byte_w && (tgt == T_PAL || tgt == T_OAM || (tgt == T_VRAM && !dsi));
 
 	// ---------------------------------------------------------------- line buffers
 	// A read of main RAM fills the line buffer of the requester's class, so a cache line fill or sequential

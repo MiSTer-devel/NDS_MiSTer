@@ -18,7 +18,8 @@
 // A new vertex on the edge from a to b, with distances ea and eb: G = |eb| / |ea - eb|, cut to 24 bits, and each word
 // is b + (a - b) * G, rounded up. Its S of the axis is w or 0. So G errs by less than one unit while |a - b| < 2^24.
 // If a sum of the polygon lies outside +-2^23, G has 31 bits: else two polygons with corners far off the screen,
-// that go along the same edge in opposite directions, could cut it a pixel apart.
+// that go along the same edge in opposite directions, could cut it a pixel apart. For the same reason a is then always
+// the corner outside: both polygons compute the same.
 // A colour is a 9-bit number: green and blue end in four ones; red has a fraction, that of the light for toon and
 // highlight (POLYGON_ATTR mode 2), else 0 in a vertex as it was sent.
 //
@@ -112,7 +113,6 @@ module gpu3d_gxclip1 #(
 	wire  [1:0] comp = ax[2] ? 2'd2 : {1'b0, ax[1]};
 	wire  [2:0] ax_n = ax[2] ? {1'b0, ax[1:0]} : ax[1] ? {2'b00, ax[0]} : 3'd0;
 	logic ph, bx, cs2, fh;
-	logic far;  // a sum lies outside +-2^23 (of a box: also in a face before)
 
 	// The vertex list: two banks of {outside: upper, lower distance; group}. A strip's reused pair stays entries
 	// 0 and 1 of bank 0.
@@ -141,15 +141,19 @@ module gpu3d_gxclip1 #(
 	// The two vertices whose words are read; in LOAD, WALK and FINAL the same one twice
 	logic [6:0] ga, gb;
 	logic       ru;  // it is one of the reused pair
-	wire cuta = ga[4] || ga[3] && !bx, cutb = gb[4] || gb[3] && !bx;  // made by a cut
+	logic [1:0] ev;  // BUILD's four places for a cut on an edge: ev[1] it leaves, ev[0] the lower plane
+	logic far;  // a sum lies outside +-2^23 (of a box: also in a face before)
+	logic new_v, fin_v;  // the operation is one of CUT, of FINAL
+	wire swap = (st == CUT || new_v) && far && ev[1];
+	wire leave = ev[1] && !swap;
+	wire [4:0] gra = swap ? gb[4:0] : ga[4:0], grb = swap ? ga[4:0] : gb[4:0];
+	wire cuta = gra[4] || gra[3] && !bx, cutb = grb[4] || grb[3] && !bx;  // made by a cut
 
 	logic [4:0] pool, g1, gd;  // next new group; the group written, two steps after g1's vertex was read
 	logic pfull;  // no group left: 31 is used again
 	wire [4:0] gn = pfull ? 5'd31 : pool;
 
-	// BUILD's four places for a cut on an edge: ev[1] it leaves, ev[0] the lower plane. up: distance w - S
-	logic [1:0] ev;
-	wire up = ev[0] ^ (comp != 2'd1);
+	wire up = ev[0] ^ (comp != 2'd1);  // distance w - S
 	wire oa = up ? ga[6] : ga[5], ob = up ? gb[6] : gb[5];
 	logic cdn;  // the cut here is made
 	wire cut_go = oa != ob && ob == ev[1] && !cdn;
@@ -214,7 +218,6 @@ module gpu3d_gxclip1 #(
 	wire wm = st == CUT;
 
 	// The sum. b0, b1: the base counts, and its bits 11:8; s1, s0: ones in bits 11:8 and 7:0
-	logic new_v, fin_v;  // the operation is one of CUT, of FINAL
 	logic b0, b1, s1, s0;
 	wire [31:0] base = {qb[31:12] & {20{b0}}, qb[11:8] & {4{b1}} | {4{s1}}, qb[7:0] & {8{b0}} | {8{s0}}};
 	wire        nz = acc[30:0] != 31'd0;
@@ -311,8 +314,8 @@ module gpu3d_gxclip1 #(
 		cw <= cw_n;
 
 		// step 0
-		if (!ph) ra <= {2'b01, ga[4:0], ca};
-		rb <= {1'b1, gb[4:0], ph && v2 ? t2 : cb};
+		if (!ph) ra <= {2'b01, gra, ca};
+		rb <= {1'b1, grb, ph && v2 ? t2 : cb};
 		if (ph) begin
 			v1  <= op;
 			v2  <= v1;
@@ -321,8 +324,8 @@ module gpu3d_gxclip1 #(
 			t2 <= t1;
 			t3  <= t2;
 			// +A +B: X + W, Z + W, 2W; -A +B: W - Y, w - S, the divisor (or reversed); a - b
-			ia  <= wm ? cnt == 4'd0 && !ev[1] : st == LOAD ? k == 2'd1 : !k[0];
-			ib  <= wm && (cnt != 4'd0 || ev[1]);
+			ia  <= wm ? cnt == 4'd0 && !leave : st == LOAD ? k == 2'd1 : !k[0];
+			ib  <= wm && (cnt != 4'd0 || leave);
 			qa_on <= {!(ru && st == LOAD && k == 2'd3), 1'b1, !col || red && (toon || cuta), !col};
 			qb_on <= {!(ru && st == LOAD), 1'b1, !col || red && (toon || cutb), !col} & {4{st != FINAL || !k[0]}};
 			new_v  <= wm || new_v && !quiet;
@@ -330,7 +333,7 @@ module gpu3d_gxclip1 #(
 		end else if (cnt == 4'd1) begin
 			// the dividend, +-B, right behind the divisor
 			ia    <= 1'b0;
-			ib    <= ev[1];
+			ib    <= leave;
 			qa_on <= 4'd0;
 		end
 

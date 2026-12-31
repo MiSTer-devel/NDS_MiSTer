@@ -391,7 +391,6 @@ static void end(void)  // with interrupts off, and for good
 {
 	IE = 0;
 	REG32(SLOT_LOCK) = 0;  // the ARM9 may have stopped while it had the slot
-	files_write_out();
 	if (ending == STOP) for (;;) halt();
 
 	// the ARM9 loads the game anew, and both start from the beginning
@@ -453,7 +452,6 @@ __attribute__((weak)) void clock_start(void) {}
 __attribute__((weak)) void spi_start(void) {}
 __attribute__((weak)) void sound_start(void) { serve(7, nothing); }
 __attribute__((weak)) void files_start(void) {}
-__attribute__((weak)) void files_write_out(void) {}
 __attribute__((weak)) void soundchip_start(void) {}
 
 void system_start(void)
