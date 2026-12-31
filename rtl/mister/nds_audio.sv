@@ -8,7 +8,7 @@
 // goes, so a sample counts from the next step on. Each of the 8 new samples is a sum over the last 32:
 //
 //   step   |  0        256       512            1792     | step
-//          |  sum 0    sum 1     sum 2   ...    sum 7    |          64 clocks each, left and right in turn
+//          |  sum 0    sum 1     sum 2   ...    sum 7    |          64 clocks each, 32 left then 32 right
 //
 // From one of them to the next the output goes in 16 even steps: the framework looks only every 142 ns, and coarse
 // steps would beat with that. It also wants each value to stand for three of its clocks, so 16 clocks are short enough.
@@ -42,14 +42,14 @@ module nds_audio (
 	};
 	logic        [10:0] t;  // clocks since the step; it stays at the end when the DS sleeps
 	logic        [ 4:0] wp;  // the newest sample
-	wire         [ 4:0] tap = t[5:1];
+	wire         [ 4:0] tap = t[4:0];
 	wire         [ 7:0] n = {tap, t[10:8]};
 	logic        [31:0] pair;
 	logic               go, go_1, first, first_1, last, last_1, last_2, ch, ch_1, ch_2;
 	logic signed [17:0] h;
 	logic signed [15:0] x;
 	logic signed [33:0] p;
-	logic signed [38:0] sum[0:1];
+	logic signed [32:0] sum;  // at most 120804 in absolute weights per phase, times 32768 and rounded
 	logic signed [15:0] next[0:1], to[0:1], from[0:1];
 	logic signed [19:0] at[0:1];  // on the way from `from` to `to`, in sixteenths
 	wire                move = &t[3:0] && (step || !(&t));
@@ -72,17 +72,17 @@ module nds_audio (
 		else if (step) t <= '0;
 		else if (!(&t)) t <= t + 11'd1;
 
-		{go, first, last, ch} <= {t[7:6] == 2'd0, tap == 5'd0, tap == 5'd31, t[0]};
+		{go, first, last, ch} <= {t[7:6] == 2'd0, tap == 5'd0, tap == 5'd31, t[5]};
 		h                     <= H[n[7] ? ~n[6:0] : n[6:0]];
-		x                     <= t[0] ? pair[31:16] : pair[15:0];
+		x                     <= t[5] ? pair[31:16] : pair[15:0];
 
 		{go_1, first_1, last_1, ch_1} <= {go, first, last && go, ch};
 		p                             <= x * h;
 
 		{last_2, ch_2} <= {last_1, ch_1};
-		if (go_1) sum[ch_1] <= (first_1 ? 39'sd32768 : sum[ch_1]) + 39'(p);
+		if (go_1) sum <= (first_1 ? 33'sd32768 : sum) + 33'(p);
 
-		if (last_2) next[ch_2] <= clamp(sum[ch_2]);
+		if (last_2) next[ch_2] <= clamp(sum);
 		for (int c = 0; c < 2; c++) begin
 			if (move) at[c] <= at[c] + 20'(to[c]) - 20'(from[c]);
 			if (move && &t[7:4]) {from[c], to[c]} <= {to[c], next[c]};
@@ -91,7 +91,7 @@ module nds_audio (
 	end
 	assign {out_l, out_r} = {at[0][19:4], at[1][19:4]};
 
-	function automatic logic [15:0] clamp(input logic signed [38:0] s);
-		clamp = s[38:31] == {8{s[31]}} ? s[31:16] : {s[38], {15{!s[38]}}};
+	function automatic logic [15:0] clamp(input logic signed [32:0] s);
+		clamp = s[32] == s[31] ? s[31:16] : {s[32], {15{!s[32]}}};
 	endfunction
 endmodule
