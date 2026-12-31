@@ -11,7 +11,7 @@ module gpu2d_obj
 	parameter int TEX_IDXW     = 8,
 	parameter int EXT_IDXW     = 6,
 	parameter bit EXT_TAG_MLAB = 1'b1,
-	parameter int OHASH        = 0
+	parameter int OHASH        = 2
 ) (
 	input  logic              clk,
 	input  logic              rst,
