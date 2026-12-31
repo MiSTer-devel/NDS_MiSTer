@@ -470,6 +470,8 @@ module nds_top #(
 	logic dm_req, dm_we, dm_cpu, dm_size32, dm_ack, dm_pair, dm_new;
 	logic [31:0] dm_addr, dm_wdata, dm_rdata, dm_dst, dm_src;
 	logic dm_unit;
+	logic [1:0] oam_wait;
+	wire dm_oam = dm_new && dm_src[27:24] == 4'h2 && dm_dst[27:24] == 4'h7;
 	logic dx_valid, dx_ready, dx_idle;  // DMA words posted to the geometry engine
 	logic io_cr;
 	logic io_req, io_pre, io_tmr, io_cpu, io_we, io_ack;
@@ -589,7 +591,7 @@ module nds_top #(
 		.rst,
 		.dsi,
 		.wramcnt,
-		.dm_req,
+		.dm_req (dm_req && !(dm_oam && oam_wait[dm_dst[10]])),
 		.dm_we,
 		.dm_cpu,
 		.dm_size32,
@@ -889,6 +891,7 @@ module nds_top #(
 		.irq_vblank(irq_vbl),
 		.irq_hblank(irq_hbl),
 		.irq_vcount(irq_vct),
+		.oam_wait,
 		.dma_vblank(dma_vbl),
 		.dma_hblank(dma_hbl),
 		.hb_regs,

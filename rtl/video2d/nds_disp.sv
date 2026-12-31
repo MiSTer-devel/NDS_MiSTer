@@ -60,6 +60,7 @@ module nds_disp
 	output logic        dma_hblank,  // ARM9 HBlank DMA pulse. The two levels below fall with it:
 	output wire         hb_regs,     // the line's registers are copied
 	output wire         hb_mem,      // its backgrounds are drawn
+	output logic [ 1:0] oam_wait,    // hold a new DMA to this engine's OAM
 	output logic        dma_dstart,  // ARM9 display-start DMA
 	output logic        dma_dstop,   // stop display-start DMA (line 194)
 	output logic        dma_mm,      // main-memory-display DMA wanted, a level
@@ -552,6 +553,18 @@ module nds_disp
 	: wh_word(
 		ld_word
 	) ? {16'd0, ld_word[0] ? {pr_q[7:0], pr_q[15:8]} : {pr_q[23:16], pr_q[31:24]}} : ld_d;
+
+	// An immediate DMA can replace OAM just as the OBJ scan starts (Aliens: Infestation).
+	// Leave room for a bank of 256 words at four clocks each. A later burst waits until
+	// that engine is done, at most to the next line. A sequential burst keeps going.
+	logic obj_run;
+	always_ff @(posedge clk) begin
+		obj_run <= obj_start || obj_busy;
+		if (rst || t_line) oam_wait <= 2'd0;
+		else if (hc == 13'(HBL - 256 * 4) && vc < 9'd191)
+			for (int i = 0; i < 2; i++) oam_wait[i] <= eng_en(i[0]) && dc_bit(i[0], 12);
+		else if (dstat[0][1] && obj_run && !obj_busy && !obj_start) oam_wait[obj_eng] <= 1'b0;
+	end
 
 	// ---------------------------------------------------------------- main
 	always_ff @(posedge clk) begin
