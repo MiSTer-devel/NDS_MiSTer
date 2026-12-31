@@ -99,9 +99,11 @@ module gpu2d_cache
 	// so with the low bits alone the layers evict each other every line. The tag keeps all the upper
 	// bits that vary (VLO), so a block is still identified exactly. HASH picks the index, with c0,
 	// c1, c2 the IDXW-bit fields of the block address from the bottom:
-	//   0: c0 ^ c1 (OBJ caches)
+	//   0: c0 ^ c1 (OBJ ext-palette cache)
 	//   1: c0 ^ reverse(c1) ^ c2 (BG map cache): keeps a 512-wide map's two screen blocks apart,
 	//      and c2 tells the engines apart
+	//   2: OBJ tiles. A row of a 64-wide OBJ takes eight blocks. Fold b[10:8] above those three
+	//      bits so that OBJs 8 KiB apart keep their rows (The Legend of Kage 2).
 	//   3: (IDXW EXTW, BG ext-palette cache) a block is one 16-colour group: ext_slot
 	//   4: (IDXW 8, BG texel cache) each bit is one of b[7:0] ^ some of b[14], b[11:8], so the tag
 	//      still identifies the block; tiles a power of two apart do not meet on one slot, nor do the
@@ -115,6 +117,7 @@ module gpu2d_cache
 		c2 = w[3*IDXW-1:2*IDXW];
 		for (int i = 0; i < IDXW; i++) r1[i] = c1[IDXW-1-i];
 		if (HASH == 1) return c0 ^ r1 ^ c2;
+		if (HASH == 2 && IDXW == 8) return c0 ^ IDXW'({b[15:14], b[10:8], b[13:11]});
 		if (HASH == 3) return IDXW'(ext_slot(b));
 		if (HASH == 4)
 			return IDXW'({
