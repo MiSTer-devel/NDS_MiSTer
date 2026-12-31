@@ -31,17 +31,22 @@ localparam CONF_STR = {
 	"O[9:8],State Slot,1,2,3,4;",
 	"-;",
 	"P1,Display Options;",
-	"P1O[2:1],Screen Layout,Side by Side,Stacked,Single,HDMI+Analog;",
-	"D2P1O[15],Screen Sizes,Equal,Large + Small;",
+	"H5P1O[2:1],Screen Layout,Side by Side,Stacked,Single,HDMI+Analog;",
+	"h5P1O[30],Screens,Both,Single;",
+	"h5H7D2P1O[31],Screen Layout,Side by Side,Stacked;",
+	"h7D7P1O[31],Screen Layout,Side by Side;",
+	"H8D2P1O[15],Screen Sizes,Equal,Large + Small;",
+	"h8D8P1O[15],Screen Sizes,Equal;",
 	"P1O[14],Primary Screen,Top,Bottom;",
 	"D2P1O[20:18],Screen Gap,None,8 Pixels,16 Pixels,24 Pixels,48 Pixels,64 Pixels,96 Pixels;",
 	"P1-;",
-	"P1O[17:16],Screen Rotation,None,Left,Right;",
+	"D9P1O[17:16],Screen Rotation,None,Left,Right;",
 	"D4P1O[27],Rotate Controls,On,Off;",
 	"P1-;",
 	"P1O[122:121],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"P1O[7],Scaling,Normal,Integer;",
-	"P1O[6:4],Scandoubler FX,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	"D5P1O[6:4],Scandoubler FX,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	"h6P1O[29],Direct Video Target,CRT,Scaler;",
 	"P1-;",
 	"P1-,Swap / Peek;",
 	"P1-,Tap to swap. Hold to peek.;",
@@ -135,11 +140,26 @@ wire  [15:0] sd_buff_din;
 wire  [12:0] sd_buff_addr;
 wire  [15:0] sd_buff_dout;
 wire         sd_buff_wr;
-wire         forced_scandoubler;
+wire         forced_scandoubler, direct_video, direct;
+wire  [27:0] direct_out;
 wire  [21:0] gamma_bus;
 wire  [35:0] ext_bus;
 assign ext_bus[32] = 1'b0;
 assign ext_bus[15:0] = '0;
+
+// On Scaler pick one or both screens apart from the layout, so Single is always available.
+wire scaler   = direct_video && status[29];
+wire single   = scaler ? status[30] : status[2];
+wire dual     = status[2:1] == 2'd3 && !scaler;
+
+// In 480 lines only one of stacking, two sizes and rotation fits.
+// For conflicting saved settings keep the rotation first, then the stack.
+wire turned   = status[17:16] != 2'd0;
+wire stacked  = !single && (scaler ? status[31] && !turned : status[1]);
+wire no_sizes = scaler && (turned || stacked);
+wire sizes    = status[15] && !no_sizes;
+wire no_stack = scaler && (turned || sizes);
+wire no_turn  = scaler && !single && (stacked || sizes);
 
 // Images: 0 the game's save, 1 the DS's firmware, mounted by Main as boot1.vhd, 2 the GBA game's save
 // WIDE: 16 bits at a time, which halves the minutes an untrimmed 512 MiB game takes
@@ -150,11 +170,14 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(3), .WIDE(1)) hps_io
 	.EXT_BUS(ext_bus),
 	.gamma_bus(gamma_bus),
 	.forced_scandoubler(forced_scandoubler),
+	.direct_video(direct_video),
 
 	.status(status),
 	.status_in('0),
 	.status_set(1'b0),
-	.status_menumask({11'd0, status[17:16] == 2'd0, ~status[21], status[2], gba_have, have[3]}),  // 0: a game is loaded, 1: a GBA game too, 2: one screen each, 3: no Return to Center, 4: no Rotation
+	// 0: a game, 1: a GBA game too, 2: one screen each, 3: no Return to Center, 4: no Rotation,
+	// 5: 31 kHz scaler, 6: Direct Video is on, 7 to 9: no stacking, two sizes or rotation
+	.status_menumask({6'd0, no_turn, no_sizes, no_stack, direct_video, scaler, !turned, ~status[21], single, gba_have, have[3]}),
 	.buttons(buttons),
 	.info_req(|notice),
 	.info({4'd0, notice}),
@@ -250,11 +273,12 @@ nds_system nds
 	.restart(status[0] | buttons[1]),
 	.big_sdram(sdram_sz[15] & sdram_sz[1]),
 
-	.set_toggle(status[2:1] == 2'd2),
-	.set_stack(status[2:1] == 2'd1),
-	.set_dual(status[2:1] == 2'd3),
+	.set_toggle(single && !dual),
+	.set_stack(stacked),
+	.set_dual(dual),
+	.set_direct(scaler),
 	.doubler(|status[6:4] || forced_scandoubler),
-	.set_sizes(status[15]),
+	.set_sizes(sizes),
 	.set_turn(status[17:16]),
 	.set_upright(status[27]),
 	.set_gap(gap),
@@ -320,6 +344,8 @@ nds_system nds
 	.vs(vs),
 	.hb(hb),
 	.vb(vb),
+	.direct(direct),
+	.direct_out(direct_out),
 	.toggle(),
 	.fb_on(fb_on),
 	.fb_dark(FB_FORCE_BLANK),
@@ -380,11 +406,12 @@ altddio_out #(
 // The framework's HDMI and VGA clock switches only accept a PLL output here.
 assign CLK_VIDEO = clk_sys;
 wire [2:0] fx = status[6:4];
-assign VGA_SL = fx > 3'd1 ? 2'(fx - 1'd1) : 2'd0;
+assign VGA_SL = !direct && fx > 3'd1 ? 2'(fx - 1'd1) : 2'd0;
+wire [27:0] native_out;
 video_mixer #(.LINE_LENGTH(512), .GAMMA(1)) video_mixer
 (
 	.CLK_VIDEO(CLK_VIDEO),
-	.CE_PIXEL(CE_PIXEL),
+	.CE_PIXEL(native_out[27]),
 	.ce_pix(ce_pix),
 	.scandoubler(|fx || forced_scandoubler),
 	.hq2x(fx == 3'd1),
@@ -398,16 +425,16 @@ video_mixer #(.LINE_LENGTH(512), .GAMMA(1)) video_mixer
 	.VBlank(vb),
 	.HDMI_FREEZE(1'b0),
 	.freeze_sync(),
-	.VGA_R(VGA_R),
-	.VGA_G(VGA_G),
-	.VGA_B(VGA_B),
-	.VGA_VS(VGA_VS),
-	.VGA_HS(VGA_HS),
-	.VGA_DE(VGA_DE)
+	.VGA_R(native_out[23:16]),
+	.VGA_G(native_out[15:8]),
+	.VGA_B(native_out[7:0]),
+	.VGA_VS(native_out[25]),
+	.VGA_HS(native_out[26]),
+	.VGA_DE(native_out[24])
 );
+assign {CE_PIXEL, VGA_HS, VGA_VS, VGA_DE, VGA_R, VGA_G, VGA_B} = direct ? direct_out : native_out;
 
-// Stacked or turned screens, two sizes and a gap are a picture in DDR3 for HDMI (nds_layout). The analog output
-// always shows one screen, or both side by side.
+// Stacked or turned screens, two sizes and a gap are a picture in DDR3 (nds_layout).
 assign FB_EN     = fb_on;
 assign FB_FORMAT = 5'b00110;  // 32 bits: R, G, B, unused
 
@@ -430,7 +457,8 @@ nds_scale nds_scale
 wire integer_scale = status[7] && int_w != 12'd0;
 assign VIDEO_ARX = integer_scale ? {1'b1, int_w} : |ar ? 13'(ar - 1'd1) : {3'd0, one_w};
 assign VIDEO_ARY = integer_scale ? {1'b1, int_h} : |ar ? 13'd0 : {3'd0, one_h};
-assign {VGA_F1, VGA_SCALER, VGA_DISABLE} = '0;
+assign {VGA_F1, VGA_SCALER} = '0;
+assign VGA_DISABLE = direct;  // keep the 31 kHz picture off the native CRT output
 assign {HDMI_FREEZE, HDMI_BOB_DEINT} = '0;
 assign HDMI_BLACKOUT = 1'b1;  // three black frames when the picture's size changes, instead of a torn one
 assign AUDIO_S   = 1'b1;

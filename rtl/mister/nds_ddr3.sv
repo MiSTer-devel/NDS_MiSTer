@@ -7,7 +7,7 @@
 //   0x20680000  the font of DSi games, up to 1 MiB (cr_* with bits 30 and 29)
 //   0x20800000  save states, 4 slots (nds_states)
 //   0x22000000  not ours: Linux draws its screen there, 8 MiB
-//   0x22800000  three pictures for HDMI (nds_layout)
+//   0x22800000  three pictures for HDMI and Direct Video (nds_layout)
 //   0x22E00000  game card (cr_*), written there by Main itself; or by nds_system, if the file is too long for that
 //   0x3D000000  the save of a card with NAND, 16 MiB (cr_* with bit 30, im_* with im_nand), or of an 8 MiB chip (fs_*)
 //   0x3E000000  the GBA slot's game, up to 32 MiB (cr_* from 0x20000000 up), written like the card
@@ -92,6 +92,12 @@ module nds_ddr3 (
 	input  logic [28:0] fb_addr,    // 64-bit words
 	input  logic [63:0] fb_data,
 	output logic        fb_next,    // 8 bytes are taken
+	// direct video: read eight pixels from a finished picture
+	input  logic        dv_req,
+	input  logic [28:0] dv_addr,    // 64-bit words
+	output logic        dv_ack,     // the address is taken this clock
+	output logic        dv_valid,
+	output logic [31:0] dv_data,
 	// MiSTer's port, on clk
 	input  logic        DDRAM_BUSY,
 	output logic [ 7:0] DDRAM_BURSTCNT,
@@ -113,7 +119,8 @@ module nds_ddr3 (
 		T_IMG,
 		T_SS,
 		T_WIFI,
-		T_SAVE
+		T_SAVE,
+		T_DV
 	} client_t;
 
 	// ---------------------------------------------------------------- ring writes: even and odd words apart
@@ -172,17 +179,20 @@ module nds_ddr3 (
 	wire        go_w = idle && q_n >= 7'd8 && (q_n >= 7'd48 && !(rg_r && rg_hurry) || !(rg_r || cr_r || fw_r || im_r || ss_r));
 	wire        go_rg = idle && !go_w && rg_r;
 	wire        go_cr = idle && !go_w && !rg_r && cr_r;
-	wire        go_fb = idle && !go_w && !rg_r && !cr_r && fb_req;
+	// Clearing a picture takes many lines. Read ahead of it, leaving a read free for the DS.
+	wire        go_dv = idle && !go_w && !rg_r && !cr_r && dv_req && t_n < 3'd5 && (fb_req || !(fw_r || im_r || ss_r || wl_r || fs_r));
+	wire        go_fb = idle && !go_w && !rg_r && !cr_r && fb_req && !go_dv;
 	wire        rest = idle && !go_w && !rg_r && !cr_r && !fb_req;
 	wire        go_fw = rest && fw_r;
 	wire        go_im = rest && !fw_r && im_r;
 	wire        go_ss = rest && !fw_r && !im_r && ss_r;
 	wire        go_wl = rest && !fw_r && !im_r && !ss_r && wl_r;
 	wire        go_fs = rest && !fw_r && !im_r && !ss_r && !wl_r && fs_r;
-	wire        rd_go = (go_fs && !fs_we) || (go_wl && !wl_we) || (go_ss && !ss_we) || go_rg || (go_cr && !cr_we) || (go_fw && !fw_we) || (go_im && !im_we);
+	wire        rd_go = go_dv || (go_fs && !fs_we) || (go_wl && !wl_we) || (go_ss && !ss_we) || go_rg || (go_cr && !cr_we) || (go_fw && !fw_we) || (go_im && !im_we);
 	wire        beat_go = free && w_left != 4'd0;
 	assign q_pop = go_w || (beat_go && w_who == W_RING);
 	assign fb_next = go_fb || (beat_go && w_who == W_PIC);
+	assign dv_ack = go_dv;
 	assign rg_rack = rg_took, cr_ack = cr_took, ss_ack = ss_took;
 
 	always_ff @(posedge clk) begin
@@ -220,8 +230,8 @@ module nds_ddr3 (
 			DDRAM_BURSTCNT <= 8'd4;
 		end
 		if (rd_go) DDRAM_RD <= 1'b1;
-		if (go_rg) begin
-			DDRAM_ADDR     <= OURS + {14'd0, rg_raddr[15:1]};
+		if (go_rg || go_dv) begin
+			DDRAM_ADDR     <= go_dv ? dv_addr : OURS + {14'd0, rg_raddr[15:1]};
 			DDRAM_BURSTCNT <= 8'd4;
 		end
 		if (go_cr) begin
@@ -332,6 +342,7 @@ module nds_ddr3 (
 		ss_rvalid <= have && t.who == T_SS && !t.dead && !rst;
 		wl_v      <= have && t.who == T_WIFI && !t.dead && !rst;
 		fs_v      <= have && t.who == T_SAVE && !t.dead && !rst;
+		dv_valid  <= have && t.who == T_DV && !t.dead && !rst;
 		rdata     <= (t.who == T_RING || t.who == T_CARD || |t.words ? word[0] : t.high) ? beat[63:32] : beat[31:0];
 		if (DDRAM_DOUT_READY) b_wp <= b_wp + 5'd1;
 		if (have) begin
@@ -342,8 +353,8 @@ module nds_ddr3 (
 		if (rst) for (int i = 0; i < 8; i++) tags[i].dead <= 1'b1;
 		if (rd_go) begin
 			tags[t_wp] <= '{
-				who: go_rg ? T_RING : go_cr ? T_CARD : go_fw ? T_FW : go_im ? T_IMG : go_ss ? T_SS : go_wl ? T_WIFI : T_SAVE,
-				words: go_rg ? 3'd7 : go_cr ? 3'd3 : go_ss ? ss_n : 3'd0,
+				who: go_rg ? T_RING : go_cr ? T_CARD : go_fw ? T_FW : go_im ? T_IMG : go_ss ? T_SS : go_wl ? T_WIFI : go_fs ? T_SAVE : T_DV,
+				words: go_rg || go_dv ? 3'd7 : go_cr ? 3'd3 : go_ss ? ss_n : 3'd0,
 				high: go_fw ? fw_addr[2] : go_im ? im_addr[2] : go_ss ? ss_addr[2] : go_wl ? wl_addr[2] : fs_addr[2],
 				dead: 1'b0
 			};
@@ -352,6 +363,7 @@ module nds_ddr3 (
 		t_n <= t_n + 3'(rd_go) - 3'(have && last);
 	end
 	assign rg_rdata = rdata, cr_rdata = rdata, fw_rdata = rdata, im_rdata = rdata, ss_rdata = rdata, wl_rdata = rdata, fs_rdata = rdata;
+	assign dv_data = rdata;
 	assign fw_ack = fw_v || fw_took;
 	assign im_ack = im_v || im_took;
 	assign wl_ack = wl_v || wl_took;
