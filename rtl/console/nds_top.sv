@@ -38,7 +38,7 @@ module nds_top #(
 	input  logic        flash8,
 	output wire         fs_req,
 	output wire         fs_we,
-	output wire  [22:2] fs_addr,
+	output wire  [23:2] fs_addr,
 	output wire  [ 3:0] fs_be,
 	output wire  [31:0] fs_wdata,
 	input  logic        fs_ack,
@@ -1195,7 +1195,13 @@ module nds_top #(
 	logic [22:2] k_sv_addr;
 	logic [ 3:0] k_sv_be;
 	logic [31:0] k_sv_wdata;
-	assign fs_req = k_sv_req && flash8, fs_we = k_sv_we, fs_addr = k_sv_addr, fs_be = k_sv_be, fs_wdata = k_sv_wdata;
+	// The large save: the card's chip, or what a DSi game keeps
+	logic big_req;
+	assign fs_req   = flash8 && (dsi ? big_req : k_sv_req);
+	assign fs_we    = dsi ? vc_we : k_sv_we;
+	assign fs_addr  = dsi ? gb_addr[23:2] : {1'b0, k_sv_addr};
+	assign fs_be    = dsi ? vc_be : k_sv_be;
+	assign fs_wdata = dsi ? vc_wdata : k_sv_wdata;
 	logic k_cr_req, k_cr_we, k_cr_ack, k_cr_rvalid;
 	logic [31:4] k_cr_addr;
 	assign sv_wr  = sv_req && sv_we && sv_ack && !sv_gba;
@@ -1292,6 +1298,7 @@ module nds_top #(
 		.rst,
 		.tick,
 		.dsi,
+		.big_save(flash8),
 		.gba_on,
 		.tm      (exmem_tm),
 		.rumble,
@@ -1327,7 +1334,10 @@ module nds_top #(
 		.s_be    (sv_be),
 		.s_wdata (sv_wdata),
 		.s_ack   (sv_ack),
-		.s_rdata (sv_rdata)
+		.s_rdata (sv_rdata),
+		.b_req   (big_req),
+		.b_ack   (fs_ack || !flash8),
+		.b_rdata (flash8 ? fs_rdata : 32'd0)
 	);
 
 	// SPI (firmware, touchscreen, power management) and RTC
@@ -1452,8 +1462,9 @@ module nds_top #(
 	);
 
 	// ---------------------------------------------------------------- system blocks
+	logic cam_irq, dsp_irq;
 	wire [31:0] ext9 = {
-		10'd0, gx_irq, 1'b0, cart_irq && !exmem_o7, 6'd0, irq_key9, 9'd0, irq_vct[0] && !asleep, irq_hbl[0] && !asleep, irq_vbl[0] && !asleep
+		6'd0, cam_irq, dsp_irq, 2'd0, gx_irq, 1'b0, cart_irq && !exmem_o7, 6'd0, irq_key9, 9'd0, irq_vct[0] && !asleep, irq_hbl[0] && !asleep, irq_vbl[0] && !asleep
 	};
 
 	nds_wifi u_wifi (
@@ -1513,6 +1524,7 @@ module nds_top #(
 	logic [11:2] ns_addr;
 	logic [31:0] ns_wdata;
 	logic [ 3:0] ndma_en;
+	logic        cam_go;
 	nds_dsi u_dsi (
 		.clk,
 		.rst,
@@ -1520,7 +1532,7 @@ module nds_top #(
 		.req    (dsi_req),
 		.we     (io_we),
 		.be     (io_be),
-		.addr   (io_addr[8:2]),
+		.addr   (io_addr[9:2]),
 		.wdata  (io_wdata),
 		.ack    (dsi_ack),
 		.rdata  (dsi_rdata),
@@ -1528,7 +1540,10 @@ module nds_top #(
 		.s_req  (ns_req),
 		.s_addr (ns_addr),
 		.s_wdata(ns_wdata),
-		.en     (ndma_en)
+		.en     (ndma_en),
+		.cam_go,
+		.cam_irq,
+		.dsp_irq
 	);
 
 	nds_sys u_sys (
@@ -1537,6 +1552,7 @@ module nds_top #(
 		.tick,
 		.dsi,
 		.ndma_en,
+		.dma_cam_go(cam_go),
 		.asleep,
 		.f1024     (sys_f1024),
 		.mx_sel    (mrx_sel),

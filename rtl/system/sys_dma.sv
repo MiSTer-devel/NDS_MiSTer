@@ -14,12 +14,12 @@
 // The write that enables a channel also copies SAD/DAD into its row: they are read in the CNT
 // write's clock and written in the next.
 // An HBlank start waits (`due`) until the 2D engine no longer needs what it would change: registers for
-// some hundred clocks, palette, OAM and VRAM for most of a line. One to main RAM or WRAM doesn't wait. A
+// some clocks, palette and VRAM for most of a line. One to main RAM or WRAM doesn't wait. A
 // DS has done the transfer by then, so if the ARM9 writes the CNT of a waiting channel, it halts until the
 // transfer is over, which still goes by the old CNT (`old_*`). The same for either CPU's write that meets
 // a start before the loader has read CNT.
 // With `dsi` the ARM7's four channels are the ARM9's too: its new DMA channels (nds_dsi). They have the ARM9's
-// range of counts, start at once or with the GX FIFO, and stall the ARM9.
+// range of counts, start at once, with the GX FIFO or with the camera (mode 5), and stall the ARM9.
 // Addresses are 28 bits. CNT takes halfword and word writes only; byte writes are ignored, and
 // nds_sys applies the same rule to its copy.
 module sys_dma (
@@ -40,6 +40,7 @@ module sys_dma (
 	input  logic [7:1] trig9,   // pulses by ARM9 start mode: 1 VBlank, 2 HBlank, 3 display start, ...;
 	                            // 4, main memory display, is a level
 	input  logic       gx_low,  // level: GX FIFO under half full (mode 7)
+	input  logic       cam_go,  // pulse: the DSi's camera has data for a chunk
 	input  logic       hb_regs,  // levels: an HBlank DMA may write now, by its target
 	input  logic       hb_mem,
 	input  logic [7:1] stop9,   // pulses: clear the enables of channels in that mode (3, 4)
@@ -102,7 +103,7 @@ module sys_dma (
 	logic [ 7:0] trg;  // the start event of each channel's mode
 	always_comb
 		for (int i = 0; i < 8; i++)
-		trg[i] = i >= 4 && dsi ? mode[i] == 3'd7 && gx_low : i >= 4 ? mode[i][1:0] != 2'd0 && trig7[mode[i][1:0]] :
+		trg[i] = i >= 4 && dsi ? mode[i] == 3'd7 && gx_low || mode[i] == 3'd5 && cam_go : i >= 4 ? mode[i][1:0] != 2'd0 && trig7[mode[i][1:0]] :
 			mode[i] == 3'd7 ? gx_low : mode[i] != 3'd0 && trig9[mode[i]];
 	wire  fresh = run[k] && !rdy[k] && (lk != k || lst == L_IDLE || lst == L_CNT);
 	wire  hit = cnt_we && en[k] && !old_v[cpu] && !old_q[cpu] && ((!cpu && due[ch]) || trg[k] || fresh);
@@ -183,7 +184,7 @@ module sys_dma (
 	// and the run ends when its masked decrement reaches 0, so 0 wraps there
 	wire [20:0] cmask = !e_cpu ? 21'h1F_FFFF : ek[1:0] == 2'd3 ? 21'h00_FFFF : 21'h00_3FFF;
 
-	wire gx = !e_cpu && mode[ek] == 3'd7;
+	wire gx = !e_cpu && (mode[ek] == 3'd7 || ek[2] && mode[ek] == 3'd5);  // in chunks (the camera's too)
 
 	wire s32 = e_s32;  // the run's unit size
 	wire pr;  // this request is two 16-bit units
@@ -330,7 +331,7 @@ module sys_dma (
 				if (en[i] && mode[i] == 3'd2 && trig9[2] && !ram[i]) due[i] <= 1'b1;
 			end
 			if (lr_v && !cpu) begin
-				pic[ch] <= reg_rd[59:56] == 4'd5 || reg_rd[59:57] == 3'd3 || reg_rd[59:36] == 24'h400024;
+				pic[ch] <= reg_rd[59:56] == 4'd5 || reg_rd[59:56] == 4'd6 || reg_rd[59:36] == 24'h400024;
 				ram[ch] <= reg_rd[59:57] == 3'd1;
 			end
 			if (lr_v) um[k] <= reg_rd[59:56] == 4'd2 || reg_rd[27:24] == 4'd2;

@@ -4,7 +4,8 @@
 //   file             kept in                       at most
 //   0  save          SDRAM, save memory            1 MiB
 //      or, NAND      DDR3, from 0x3D000000         16 MiB; what the file does not fill is blank. An 8 MiB save
-//                                                  chip too, as a card with nand_base 390h
+//                                                  chip too, as a card with nand_base 390h, and a DSi game's save
+//                                                  of more than 1 MiB, with 350h
 //   1  firmware      DDR3                          256 KiB
 //   2  GBA save      SDRAM, below save memory      128 KiB; what the file does not fill is blank
 //

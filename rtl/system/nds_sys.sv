@@ -10,7 +10,7 @@
 //   0x208/0x210/0x214 IME/IE/IF       0x280..0x2BF DIV/SQRT (ARM9)
 //   0x4100000 IPCFIFORECV
 module nds_sys #(
-	parameter logic [31:0] IF_PUT9 = 32'h2F1F7F,
+	parameter logic [31:0] IF_PUT9 = 32'hF32F1F7F,
 	parameter logic [31:0] IF_PUT7 = 32'h1CF1FFF,
 	parameter bit          RG1     = 1'b1
 ) (
@@ -40,6 +40,7 @@ module nds_sys #(
 	// DMA events
 	input  logic [ 7:1] dma_trig9,
 	input  logic        dma_gx_low,
+	input  logic        dma_cam_go,
 	input  logic        hb_regs,  // an HBlank DMA may write registers, memory in use for the picture
 	input  logic        hb_mem,
 	input  logic [ 7:1] dma_stop9,
@@ -266,6 +267,7 @@ module nds_sys #(
 		.reg_rd,
 		.trig9    (dma_trig9),
 		.gx_low   (dma_gx_low),
+		.cam_go   (dma_cam_go),
 		.hb_regs,
 		.hb_mem,
 		.stop9    (dma_stop9),

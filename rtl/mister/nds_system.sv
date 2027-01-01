@@ -140,7 +140,8 @@ module nds_system #(
 	wire  [ 1:0] own_bios = have_bios & use_bios;
 	logic        new_game;  // its header has not been read yet
 	logic [ 9:0] nand_base;  // where a NAND card's save starts, else 0
-	logic        flash8;  // the card has a save chip of 8 MiB (Art Academy). It is kept like a NAND save of that size
+	logic        flash8;  // the card has a save chip of 8 MiB (Art Academy), or a DSi game wants more than 1 MiB. It is kept
+	                      // like a NAND save
 	logic        im_loading, im_req, im_fw, im_nand, im_we, im_ack, sd_im_ack, dd_im_ack, sv_new, fw_have, fw_menu, fw_half;
 	logic [23:2] im_addr;
 	logic [31:0] im_wdata, im_rdata, sd_im_rdata, dd_im_rdata;
@@ -369,6 +370,7 @@ module nds_system #(
 				if (hw == 4'd14) dsi_save <= cr_rdata;
 				if (hw == 4'd15) begin
 					dsi_save   <= dsi_save + cr_rdata;
+					if (dsi_game && big_sdram && dsi_save + cr_rdata > 32'h10_0000) {flash8, nand_base} <= {1'b1, 10'h350};
 					dsi_no     <= dsi_game && !big_sdram;
 					have_game  <= rom_size != 32'd0 && !(dsi_game && !big_sdram);
 					new_game <= 1'b0;
@@ -629,10 +631,10 @@ module nds_system #(
 		rumble <= rum_t > 22'd1;
 	end
 	logic        fs_req, fs_we, fs_ack;
-	logic [22:2] fs_addr;
+	logic [23:2] fs_addr;
 	logic [ 3:0] fs_be;
 	logic [31:0] fs_wdata, fs_rdata;
-	wire  [23:2] fs_at = {3'(fs_addr[22:21]) + 3'd1, fs_addr[20:2]};  // 8 MiB from 0x3D200000, where nds_images keeps them
+	wire  [23:2] fs_at = {fs_addr[23:17] + nand_base[6:0], fs_addr[16:2]};  // in the 16 MiB at 0x3D000000, as nds_images
 	logic        aud_step;
 	logic [15:0] ds_l, ds_r;
 	nds_audio u_audio (

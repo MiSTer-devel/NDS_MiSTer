@@ -27,6 +27,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) c
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) console/nds_fabric.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) video2d/nds_vram.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) system/nds_dsi.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) system/nds_dsp_stub.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) system/nds_io.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) video2d/nds_disp_refs.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) video2d/nds_disp.sv]

@@ -57,4 +57,6 @@ void clock_start(void);     // 5
 void spi_start(void);       // 4, 6, 8, 9: they share the bus
 void sound_start(void);     // 7
 void files_start(void);     // 20
+void random_start(void);    // 19
+void camera_start(void);    // 21
 void soundchip_start(void); // 24

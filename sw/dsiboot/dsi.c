@@ -157,8 +157,9 @@ u32 dsi_start(void)
 	copy(WINDOW + 0x18000, BIOS7, 0x4000);
 	copy(WINDOW + 0x24000, STATES, 0x2800);          // in the DS's place; a reset brings that one back
 
-	// ---- the switches of a DSi's parts, the work RAM's banks, no DMA
-	for (u32 r = 0x04004000; r < 0x04004200; r += 4) REG32(r) = 0;
+	// ---- the switches of a DSi's parts, the work RAM's banks, no DMA, a camera that sees black
+	for (u32 r = 0x04004000; r < 0x04004220; r += 4) REG32(r) = 0;
+	REG32(0x04004204) = 0x80008000;
 	REG32(0x04004000) = 1;
 	REG32(0x04004004) = 0x187;
 	REG32(0x04004008) = 0x8307F100;

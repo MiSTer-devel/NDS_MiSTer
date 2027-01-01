@@ -98,10 +98,10 @@ module gpu2d_cache
 	// The index folds higher block-address bits in: BG map bases are 2 KB apart and char bases 16 KB,
 	// so with the low bits alone the layers evict each other every line. The tag keeps all the upper
 	// bits that vary (VLO), so a block is still identified exactly. HASH picks the index, with c0,
-	// c1, c2 the IDXW-bit fields of the block address from the bottom:
+	// c1 the IDXW-bit fields of the block address from the bottom:
 	//   0: c0 ^ c1 (OBJ ext-palette cache)
-	//   1: c0 ^ reverse(c1) ^ c2 (BG map cache): keeps a 512-wide map's two screen blocks apart,
-	//      and c2 tells the engines apart
+	//   1: (IDXW 6, BG map cache) layers and engines meet only in different rows, which one line doesn't
+	//      need together. The 32 rows a line crosses in a turned map, 4 or 8 blocks apart, keep their own slots
 	//   2: OBJ tiles. A row of a 64-wide OBJ takes eight blocks. Fold b[10:8] above those three
 	//      bits so that OBJs 8 KiB apart keep their rows (The Legend of Kage 2).
 	//   3: (IDXW EXTW, BG ext-palette cache) a block is one 16-colour group: ext_slot
@@ -110,13 +110,12 @@ module gpu2d_cache
 	//      rows of a turned map 128 bytes wide, blocks 4 apart (b[8] is in three bits for that)
 	function automatic logic [IDXW-1:0] idx_of(input blk_t b);
 		logic [3*IDXW-1:0] w;
-		logic [IDXW-1:0] c0, c1, c2, r1;
+		logic [IDXW-1:0] c0, c1;
 		w  = (3 * IDXW)'(b);
 		c0 = w[IDXW-1:0];
 		c1 = w[2*IDXW-1:IDXW];
-		c2 = w[3*IDXW-1:2*IDXW];
-		for (int i = 0; i < IDXW; i++) r1[i] = c1[IDXW-1-i];
-		if (HASH == 1) return c0 ^ r1 ^ c2;
+		if (HASH == 1 && IDXW == 6)
+			return c0 ^ IDXW'({b[12] ^ b[10] ^ b[8] ^ b[6], b[11] ^ b[9] ^ b[7], b[14] ^ b[9] ^ b[8], b[13] ^ b[7], b[6], b[14]});
 		if (HASH == 2 && IDXW == 8) return c0 ^ IDXW'({b[15:14], b[10:8], b[13:11]});
 		if (HASH == 3) return IDXW'(ext_slot(b));
 		if (HASH == 4)

@@ -8,11 +8,13 @@
 // The fabric brings one access at a time, only from the CPU that has the slot.
 // With `dsi` there is no slot. The ARM7's program for DSi games finds instead, as fast as the memories are:
 //   0x08000000-0x0BFFFFFF  the game's file   0x0D000000  save memory, 1 MiB   0x0D100000  the font file, 1 MiB
+//   0x0C000000-0x0CFFFFFF  the save of a game that wants more, in DDR3 (b_*); its address, data and byte enables are the fabric's
 module nds_gbaslot (
 	input  logic        clk,
 	input  logic        rst,
 	input  logic        tick,    // 33.51 MHz enable
 	input  logic        dsi,
+	input  logic        big_save, // the game's save is the one in DDR3, at both addresses (older save states use the lower one)
 	input  logic        gba_on,  // a GBA game is in the slot
 	input  logic [ 4:0] tm,      // EXMEMCNT bits 4:0, the access times
 	output logic        rumble,  // one clock each time the actuator moves
@@ -51,9 +53,12 @@ module nds_gbaslot (
 	output logic [ 3:0] s_be,
 	output logic [31:0] s_wdata,
 	input  logic        s_ack,
-	input  logic [31:0] s_rdata
+	input  logic [31:0] s_rdata,
+	output logic        b_req,   // held until b_ack
+	input  logic        b_ack,
+	input  logic [31:0] b_rdata
 );
-	typedef enum logic [2:0] { G_IDLE, G_ROMQ, G_ROMD, G_SV, G_ER, G_FIN } gst_t;
+	typedef enum logic [2:0] { G_IDLE, G_ROMQ, G_ROMD, G_SV, G_BIG, G_ER, G_FIN } gst_t;
 	gst_t       st;
 	logic [6:0] wc;  // 33.51 MHz cycles the access must still take
 	logic [1:0] bt;  // word of the ROM block
@@ -69,6 +74,7 @@ module nds_gbaslot (
 
 	wire        sram = addr[25] && !dsi;
 	wire        fsave = addr[26:24] == 3'd5 && !addr[20];  // (with dsi) save memory
+	wire        fbig = addr[26:24] == 3'd4 || big_save && fsave;  // ... or a large one
 	// the last 16 bytes read through the ROM port, for the ARM7's word by word reads
 	logic        bk_v;
 	logic [26:4] bk_a;
@@ -134,6 +140,7 @@ module nds_gbaslot (
 	assign cs_ack  = s_ack && !s_own;
 
 	assign ack = st == G_FIN && wc == 7'd0;
+	assign b_req = st == G_BIG;
 
 	always_ff @(posedge clk) begin
 		if (p_ack && !p_we) begin
@@ -159,7 +166,7 @@ module nds_gbaslot (
 			G_IDLE: if (req && dsi) begin
 				wc    <= 7'd0;
 				rdata <= bk_q;
-				st    <= fsave ? G_SV : we || bk_hit ? G_FIN : G_ROMQ;
+				st    <= fbig ? G_BIG : fsave ? G_SV : we || bk_hit ? G_FIN : G_ROMQ;
 			end else if (req) begin
 				wc <= wt;
 				st <= G_FIN;
@@ -217,6 +224,10 @@ module nds_gbaslot (
 			end
 			G_SV: if (g_ack) begin
 				rdata <= s_rdata;
+				st    <= G_FIN;
+			end
+			G_BIG: if (b_ack) begin
+				rdata <= b_rdata;
 				st    <= G_FIN;
 			end
 			G_ER: if (g_ack) begin

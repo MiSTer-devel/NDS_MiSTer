@@ -10,6 +10,10 @@
 // Some games have a second one behind it, "dataPrv:". Their sizes are in the game's header. A game can have its own save
 // under a second name as well, "otherPub:" and "otherPrv:".
 //
+// "photo:" is the camera's album, which some games open at their start and can't do without. Ours is an empty one in
+// RAM: what a game puts there is gone with the next start. "share:" is storage that titles have in common, for sounds
+// and the like. Here each has its own, behind its save if that is a large one, else in RAM too.
+//
 // The game's own file, "nand:/<srl>" or by its name "nand:/title/.../00000000.app", is where it reads its data from.
 // "nand:/<sharedFont>" is the DSi's system font, a file of ours in the same format. Nothing else is on "nand:".
 // The core shows the ARM7 the game's file, the save and the font in the GBA slot's area and behind it.
@@ -23,26 +27,34 @@ enum { OK = 0, FAILED = 1, NO_MORE = 3, UNSUPPORTED = 4, BAD_ARGUMENT = 5, NO_RO
 #define HEADER ((const u8 *)0x02FFE000)  // the game's
 #define GAME   ((const u8 *)0x08000000)  // its file
 #define SAVE   ((u8 *)0x0D000000)        // the save chip's memory, 1 MiB
+#define LARGE  ((u8 *)0x0C000000)        // the same for a game that wants more, up to 16 MiB
 #define FONT   ((const u8 *)0x0D100000)  // the system font's file, up to 1 MiB
 #define GAME_PATH ((char *)0x02FFDFC0)   // where a DSi's launcher leaves the name of the game's file
 
 #define EXMEMSTAT REG16(0x04000204)
 
 #define FILES 8
-static MAIN_RAM FATFS volume[2];
+#define VOLUMES 4
+#define ALBUM   2  // the photo album's volume
+#define SHARE   3
+static MAIN_RAM FATFS volume[VOLUMES];
 static MAIN_RAM FIL   file[FILES];  // open files. Several handles may have the same one: they share its length and data
 static struct { FIL *f; u32 here, rights; } handle[FILES];  // and have their own place and rights. f 0: free
 static MAIN_RAM TCHAR file_path[FILES][FF_MAX_LFN + 4];
 static MAIN_RAM DIR   dir[FILES];
 static MAIN_RAM FIL   other;   // for a moment, inside one command
 static u8    dir_used[FILES];
-static u32   first_sector[2], sectors[2];  // of each volume in the save chip; 0 sectors: there is none
-static const TCHAR *const drive[2] = {(const TCHAR *)L"0:", (const TCHAR *)L"1:"};
+static u8   *base[VOLUMES];  // where each volume lies. The save is in SAVE or LARGE, by the sizes in the header, as the core decides it
+static u32   sectors[VOLUMES];  // 0: there is none
+static const TCHAR *const drive[VOLUMES] = {(const TCHAR *)L"0:", (const TCHAR *)L"1:", (const TCHAR *)L"2:", (const TCHAR *)L"3:"};
+static MAIN_RAM u8 album[256][512], share[256][512];
 static MAIN_RAM TCHAR path[2][FF_MAX_LFN + 4];
 
-static const char drive_name[4][9] = {"dataPub", "dataPrv", "otherPub", "otherPrv"};  // bit 0: the volume
+#define DRIVES 6
+static const char drive_name[DRIVES][9] = {"dataPub", "dataPrv", "otherPub", "otherPrv", "photo", "share"};
+static const u8 volume_of[DRIVES] = {0, 1, 0, 1, ALBUM, SHARE};
 #define SECOND 4
-static u8 second[SECOND];  // the second names in use: 2 or 3, by handle; 0: free
+static u8 second[SECOND];  // the drives a game has asked for: 2, 3 or 5, by handle; 0: free
 
 // A read from the game's file goes on in parts, so that others get their turn in between
 #define PART 0x8000
@@ -53,10 +65,10 @@ static struct { const u8 *at; u32 size, here; } fixed[FIXED];  // at 0: free
 #define GAME_SIZE (*(const u32 *)(HEADER + 0x210) ? *(const u32 *)(HEADER + 0x210) : *(const u32 *)(HEADER + 0x80))
 
 // ---- the volumes
-static u8 *sector(BYTE v, LBA_t n) { return SAVE + 512 * (first_sector[v] + n); }
+static u8 *sector(BYTE v, LBA_t n) { return base[v] + 512 * n; }
 static int inside(BYTE v, LBA_t n, UINT count) { return n < sectors[v] && count <= sectors[v] - n; }
 
-DSTATUS disk_status(BYTE v) { return v < 2 && sectors[v] ? 0 : STA_NODISK; }
+DSTATUS disk_status(BYTE v) { return v < VOLUMES && sectors[v] ? 0 : STA_NODISK; }
 DSTATUS disk_initialize(BYTE v) { return disk_status(v); }
 
 DRESULT disk_read(BYTE v, BYTE *p, LBA_t n, UINT count)
@@ -92,6 +104,8 @@ static int format(BYTE v)
 		if ((tracks + 1) * heads * heads > max) break;
 		size = (tracks + 1) * heads * heads; tracks++;
 	}
+	// and one track more, if only the heads didn't fit: Flipnote Studio takes no volume of less than 97% of its size
+	if ((tracks + 1) * heads * heads <= max) size = ++tracks * heads * heads;
 	u32 cluster = size > 8192 ? 8 : size > 1024 ? 4 : 1, roots = max * 512 < 0x8C000 ? 32 : 512;
 	u32 fat = ((size + cluster - 1) / cluster + 1) / 2 * 3, fats = (fat + 511) / 512;
 	if (1 + 2 * fats + roots / 16 >= size) return 0;
@@ -114,6 +128,29 @@ static int format(BYTE v)
 	}
 	f_mount(&volume[v], drive[v], 0);
 	return 1;
+}
+
+// The album's folders, and the list of its pictures with nothing in it: a header, then room for 500 entries
+static void fill_album(void)
+{
+	static const TCHAR *const folder[] = {(const TCHAR *)L"2:/DCIM", (const TCHAR *)L"2:/private", (const TCHAR *)L"2:/private/ds",
+		(const TCHAR *)L"2:/private/ds/app", (const TCHAR *)L"2:/private/ds/app/484E494A", (const TCHAR *)L"2:/private/ds/app/484E494A/DCIM"};
+	u8 list[32] = {'0', 'T', 'I', 'P', '0', '0', '_', '1'};
+	UINT n;
+	for (u32 i = 0; i < sizeof folder / sizeof *folder; i++) f_mkdir(folder[i]);
+	put16(list + 8, 500); list[11] = 1; put16(list + 22, 24);
+	u32 crc = 0;
+	for (u32 i = 0; i < 24 + 500 * 16 + 8; i++) {
+		if (i < 24) crc ^= list[i];
+		for (int b = 0; b < 8; b++) crc = crc & 1 ? crc >> 1 ^ 0xA001 : crc >> 1;
+	}
+	put16(list + 20, crc);
+	if (f_open(&other, (const TCHAR *)L"2:/private/ds/app/484E494A/pit.bin", FA_WRITE | FA_CREATE_NEW)) return;
+	for (u32 at = 0; at < 24 + 500 * 16 + 8; at += 32) {
+		f_write(&other, list, 32, &n);
+		memset(list, 0, 32);
+	}
+	f_close(&other);
 }
 
 static int blank(const u32 *p)  // a sector nobody has written
@@ -146,21 +183,21 @@ static u32 done(FRESULT r)
 
 static int exists(int d)  // a drive, by its place in drive_name[]
 {
-	int there = d < 2;
+	int there = d < 2 || d == 4;
 	for (int i = 0; i < SECOND; i++) there |= second[i] == d;
-	return there && sectors[d & 1];
+	return there && sectors[volume_of[d]];
 }
 
 // "dataPub:/name" to "0:/name"; other storage doesn't exist here
 static const TCHAR *path_of(const u8 *arg, int k)
 {
 	const u16 *p = (const u16 *)arg;
-	for (int d = 0; d < 4; d++) {
+	for (int d = 0; d < DRIVES; d++) {
 		int i = 0;
 		while (drive_name[d][i] && p[i] == (u8)drive_name[d][i]) i++;
 		if (drive_name[d][i] || p[i++] != ':' || !exists(d)) continue;
 		TCHAR *o = path[k];
-		*o++ = '0' + (d & 1); *o++ = ':'; *o++ = '/';
+		*o++ = '0' + volume_of[d]; *o++ = ':'; *o++ = '/';
 		if (p[i] == '/') i++;
 		for (int n = 0; p[i] && n < FF_MAX_LFN; n++) *o++ = p[i++];
 		*o = 0;
@@ -194,9 +231,10 @@ static u32 fixed_file(const u16 *p, const u8 **at)  // its size; 0: no such file
 
 static int name_of(const u8 *arg)  // a drive's name in ASCII, with a colon or without
 {
-	for (int d = 0; d < 4; d++) {
-		const u8 *end = arg + (d < 2 ? 7 : 8);
-		if (!memcmp(arg, drive_name[d], end - arg) && !end[*end == ':']) return d;
+	for (int d = 0; d < DRIVES; d++) {
+		int n = 0;
+		while (drive_name[d][n] && arg[n] == (u8)drive_name[d][n]) n++;
+		if (!drive_name[d][n] && !arg[n + (arg[n] == ':')]) return d;
 	}
 	return -1;
 }
@@ -232,7 +270,7 @@ static FRESULT empty(FIL *f)
 static u32 write_out(void)  // all open files, also after an error; the first one counts
 {
 	u32 e = OK;
-	for (int i = 0; i < 2; i++) {  // the sector FatFs holds: after a command that failed it may still wait, in both FATs
+	for (int i = 0; i < VOLUMES; i++) {  // the sector FatFs holds: after a command that failed it may still wait, in both FATs
 		FATFS *v = &volume[i];
 		if (!v->fs_type || !v->wflag) continue;
 		if (disk_write(i, v->win, v->winsect, 1)) { e = FAILED; continue; }
@@ -253,7 +291,7 @@ static void look_anew(void)
 {
 	u32 open = 0;
 	STATE_LOADED = 0;
-	for (int v = 0; v < 2; v++) if (sectors[v]) f_mount(&volume[v], drive[v], 0);
+	for (int v = 0; v < VOLUMES; v++) if (sectors[v]) f_mount(&volume[v], drive[v], 0);
 	for (int i = 0; i < FILES; i++) {
 		if (file[i].obj.fs && handles(&file[i], ~0u)) open |= 1u << i;
 		file[i].obj.fs = dir[i].obj.fs = 0;
@@ -261,7 +299,7 @@ static void look_anew(void)
 	// command() sets the handles' rights. A long and a short name may mean one file now: only the first gets it
 	for (int i = 0; i < FILES; i++) if (open >> i & 1 && !path_is_open(file_path[i])) f_open(&file[i], file_path[i], FA_READ);
 	// a new save only. If it is damaged the game learns that, and may format it
-	for (int v = 0; v < 2; v++) if (sectors[v] && blank((const u32 *)sector(v, 0))) format(v);
+	for (int v = 0; v < VOLUMES; v++) if (v != ALBUM) if (sectors[v] && blank((const u32 *)sector(v, 0))) format(v);
 }
 
 // Memory a request may name: only main RAM. Else a wrong address could reach the save, or our own work RAM
@@ -349,12 +387,14 @@ static u32 command(u8 *r)
 	case 2: case 30:  // format, erase
 		if ((i = drive_of(r + 0x10)) < 0) return NOT_FOUND;
 		if (c == 30 && i > 1) return DENIED;
-		return format(i & 1) ? OK : FAILED;
+		if (!format(volume_of[i])) return FAILED;
+		if (volume_of[i] == ALBUM) fill_album();
+		return OK;
 	case 4: {  // room on a drive
 		FATFS *v;
 		DWORD room;
 		if ((i = drive_of(r + 0x10)) < 0) return NOT_FOUND;
-		if ((e = f_getfree(drive[i & 1], &room, &v))) return done(e);
+		if ((e = f_getfree(drive[volume_of[i]], &room, &v))) return done(e);
 		u32 size = 512 * v->csize, all = v->n_fatent - 2;
 		W(0x20) = size * all; W(0x24) = 0; W(0x28) = size * room; W(0x2C) = 0;
 		W(0x30) = FILES; W(0x34) = 0; W(0x38) = FILES; W(0x3C) = 0;
@@ -488,7 +528,7 @@ static u32 command(u8 *r)
 		}
 		for (n = 0; second[n]; ) if (++n == SECOND) return NO_ROOM;
 		i = name_of(r + 0x1C);
-		if (i < 2 || !sectors[i & 1] || memcmp(r + 0x10, HEADER + 0x230, 8)) return DENIED;
+		if (i < 2 || i == 4 || !sectors[volume_of[i]] || (i < 4 && memcmp(r + 0x10, HEADER + 0x230, 8))) return DENIED;
 		second[n] = i;
 		W(0x18) = n;
 		return OK;
@@ -505,9 +545,10 @@ static u32 names(u8 *r)
 {
 	char *o = (char *)W(0x18);
 	if (!o) return OK;
-	if (!in_ram(W(0x18), 5 + 2 * 8 + 1)) return BAD_ARGUMENT;
+	if (!in_ram(W(0x18), 5 + 2 * 8 + 6 + 1)) return BAD_ARGUMENT;
 	memcpy(o, "nand", 5); o += 5;
 	for (int v = 0; v < 2; v++) if (sectors[v]) { memcpy(o, drive_name[v], 8); o += 8; }
+	memcpy(o, "photo", 6); o += 6;
 	*o = 0;
 	return OK;
 }
@@ -578,15 +619,25 @@ void files_start(void)
 	memcpy(o, "/content/00000000.app", 22);
 
 	STATE_BUSY = 1;
-	u32 at = 0;
+	const u32 *size = (const u32 *)(HEADER + 0x238);
+	u32 at = 0, room = size[0] + size[1] > 0x100000 ? 0x1000000 / 512 : 0x100000 / 512;
 	for (int v = 0; v < 2; v++) {
-		u32 n = *(const u32 *)(HEADER + 0x238 + 4 * v) / 512;
-		first_sector[v] = at;
+		u32 n = size[v] / 512;
+		base[v] = (room > 0x100000 / 512 ? LARGE : SAVE) + 512 * at;
 		at += n;
-		if (!n || at > 2048) continue;  // more than the save chip holds
+		if (!n || at > room) continue;
 		sectors[v] = n;
 	}
+	u32 shared = HEADER[0x20C] * 32;  // in 16 KiB
+	if (shared) {
+		int large = room > 0x100000 / 512 && at + shared <= room;
+		base[SHARE] = large ? LARGE + 512 * at : share[0];
+		sectors[SHARE] = large ? shared : sizeof share / 512;
+	}
 	look_anew();
+	base[ALBUM] = album[0];
+	sectors[ALBUM] = sizeof album / 512;
+	if (format(ALBUM)) fill_album();
 	STATE_BUSY = 0;
 	serve(20, message);
 }

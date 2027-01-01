@@ -452,6 +452,8 @@ __attribute__((weak)) void clock_start(void) {}
 __attribute__((weak)) void spi_start(void) {}
 __attribute__((weak)) void sound_start(void) { serve(7, nothing); }
 __attribute__((weak)) void files_start(void) {}
+__attribute__((weak)) void random_start(void) {}
+__attribute__((weak)) void camera_start(void) {}
 __attribute__((weak)) void soundchip_start(void) {}
 
 void system_start(void)
@@ -506,13 +508,14 @@ void system_start(void)
 	on_line(SLOTS - 1, 188, read_buttons);  // shortly before most games look at them
 
 	files_start();
+	random_start();
+	camera_start();
 	soundchip_start();
 	sound_start();
 	clock_start();
 	spi_start();
 	// Last, as with 13 the driver of the GBA slot may take the slot at once
 	serve(18, extra_ram_message);
-	serve(19, nothing);
 	serve(11, card_message);
 	serve(14, nothing);
 	serve(16, nothing);

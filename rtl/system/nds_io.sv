@@ -6,7 +6,7 @@
 //   ARM9  0x240-0x249 VRAMCNT, WRAMCNT, 0x060 DISP3DCNT (0x320-0x7FF go to nds_gpu3d)
 //   ARM7  0x134 RCNT, 0x136 EXTKEYIN, 0x204 EXMEMSTAT, 0x240 VRAMSTAT/WRAMSTAT
 //   ARM7  0x300 POSTFLG/HALTCNT, 0x304 POWCNT2, 0x308 BIOSPROT
-//   ARM9  0x4000-0x41FF a DSi's switches and new DMA (nds_dsi)
+//   ARM9  0x4000-0x433F a DSi's switches, new DMA, camera and DSP (nds_dsi)
 //   both  0xF00-0xF27 core registers for the boot program (not DS registers)
 module nds_io (
 	input  logic        clk,
@@ -132,7 +132,7 @@ module nds_io (
 		if (io_cart_hit) begin
 			dev = D_CART;
 		end else if (!a9 && wa[21]) dev = D_WIFI;
-		else if (dsi && a9 && wa[21:7] == 15'h0020) dev = D_DSI;
+		else if (dsi && a9 && (wa[21:7] == 15'h0020 || wa[21:3] == 19'h00210 || wa[21:4] == 18'h0010C)) dev = D_DSI;
 		else if (dsi && !a9 && wa >= 22'h02C && wa <= 22'h037) dev = D_NONE;  // (the channels are the ARM9's)
 		else if (wa == 22'h04_0000) dev = D_SYS;  // 0x4100000 IPCFIFORECV
 		else if (wa[21:12] == 10'd0) begin

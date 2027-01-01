@@ -53,6 +53,8 @@ module gpu2d
 	input  logic [ 8:0] oam_waddr,
 	input  logic [31:0] oam_wdata,
 	input  logic [ 3:0] oam_be,
+	input  logic        oam_go,   // pulse: a line begins, copy OAM for the OBJs of the next one
+	input  logic        oam_odd,  // that is an odd line; stands during the copy
 	// jobs
 	input  logic        bg_start,
 	input  logic        bg_eng,
@@ -297,15 +299,47 @@ module gpu2d
 	);
 
 	// OAM as 256 x 64: entry n of engine e is word {e, n}
+	// A DS reads the entries for line n+1 from the start of line n on, two cycles each. Our OBJ engine
+	// draws that line later, so it works from a copy made at the DS's time, one for odd and one for even
+	// lines. Games that change OAM halfway down the screen (Contra 4) lost rows of OBJs without it:
+	//
+	//   line      | n                            | n+1
+	//   copy      | entries for n+1              | for n+2
+	//   engine    |                      draws n+1 ......... | draws n+2
 	logic [7:0] oam_ra, o_oam_ra;
-	logic [63:0] oam_q;
-	// The CPU's OAM read takes a clock in which the OBJ engine neither runs nor starts (on the DS
-	// the CPU also waits for the OBJ engine's OAM use outside blanking).
+	logic [63:0] oam_q, oam_lq;
+	logic [8:0] oc_n;  // clocks since the copy's start: {entry, 0, engine}, the others are the CPU's
+	logic       oc_on, oc_we;
+	logic [7:0] oc_wa;
+	wire        oc_rd = oc_on && !oc_n[1];
+	always_ff @(posedge clk) begin
+		if (oam_go) {oc_on, oc_n} <= {1'b1, 9'd0};
+		else if (oc_on) {oc_on, oc_n} <= {oc_n != 9'h1FF, oc_n + 9'd1};
+		oc_we <= oc_rd;
+		oc_wa <= {oc_n[0], oc_n[8:2]};
+		if (rst) oc_on <= 1'b0;
+	end
+	nds_sdp_ram u_oam_copy_lo (
+		.clk,
+		.we   ({4{oc_we}}),
+		.waddr({oam_odd, oc_wa}),
+		.wdata(oam_lq[31:0]),
+		.raddr({obj_slot_q, o_oam_ra}),
+		.rdata(oam_q[31:0])
+	);
+	nds_sdp_ram u_oam_copy_hi (
+		.clk,
+		.we   ({4{oc_we}}),
+		.waddr({oam_odd, oc_wa}),
+		.wdata(oam_lq[63:32]),
+		.raddr({obj_slot_q, o_oam_ra}),
+		.rdata(oam_q[63:32])
+	);
 	logic        oam_ch;
-	assign oam_cgnt = oam_cre && !obj_busy && !obj_start;
-	assign oam_ra   = oam_cgnt ? oam_cra[8:1] : o_oam_ra;
+	assign oam_cgnt = oam_cre && !oc_rd;
+	assign oam_ra   = oc_rd ? {oc_n[0], oc_n[8:2]} : oam_cra[8:1];
 	always_ff @(posedge clk) oam_ch <= oam_cra[0];
-	assign oam_cq = oam_ch ? oam_q[63:32] : oam_q[31:0];
+	assign oam_cq = oam_ch ? oam_lq[63:32] : oam_lq[31:0];
 	gpu2d_ram_be_as #(
 		.AW(8)
 	) u_oam_lo (
@@ -316,7 +350,7 @@ module gpu2d
 		.wdata (oam_wdata),
 		.astall(1'b0),
 		.raddr (oam_ra),
-		.rdata (oam_q[31:0])
+		.rdata (oam_lq[31:0])
 	);
 	gpu2d_ram_be_as #(
 		.AW(8)
@@ -328,7 +362,7 @@ module gpu2d
 		.wdata (oam_wdata),
 		.astall(1'b0),
 		.raddr (oam_ra),
-		.rdata (oam_q[63:32])
+		.rdata (oam_lq[63:32])
 	);
 
 	// OBJ line buffers, one per line parity; the BG side owns the one it reads

@@ -206,7 +206,7 @@ module nds_fabric #(
 				8'h04: tgt = T_IO;
 				8'h06: tgt = T_VRAM;
 				8'h08, 8'h09, 8'h0A: tgt = T_GBA;
-				8'h0B, 8'h0D: tgt = dsi ? T_GBA : T_NONE;
+				8'h0B, 8'h0C, 8'h0D: tgt = dsi ? T_GBA : T_NONE;
 				default: tgt = T_NONE;
 			endcase
 		end

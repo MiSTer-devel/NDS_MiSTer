@@ -495,7 +495,9 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
         for (u32 i = 0; i < 0x800; i++) m[0x600 + i] = i >= 0x260 && i < 0x278 ? 0 : gx(i);
         for (u32 i = 0xE00; i < 0x1000; i++) m[i] = 0;
 #ifdef DSI
-        for (u32 i = 0; i < 0x80; i++) m[0xE00 + i] = R32(0x04004000 + 4 * i);
+        for (u32 i = 0; i < 0x88; i++) m[0xE00 + i] = R32(0x04004000 + 4 * i);
+        m[0xE88] = R32(0x04004308); m[0xE89] = R32(0x04004314);   // the DSP's stub: what it may interrupt for,
+        m[0xE8A] = R32(0x0400430C);                               // and which answers wait
 #endif
         u32 h = BLK;
         put(&h, 1); put(m, BLK / 4);
@@ -518,7 +520,11 @@ __attribute__((minsize)) u32 main9(void)     // (once a state: small, not fast)
         if (ver < 2) S->if9 = S->if7 = 0;
         if (ver < 3) R32(K9 + 0x610) = 0x7FFF;
 #else
-        for (u32 i = 0; i < 0x80; i++) R32(0x04004000 + 4 * i) = m[0xE00 + i];  // (their DMA was off)
+        for (u32 i = 0; i < 0x88; i++) R32(0x04004000 + 4 * i) = m[0xE00 + i];  // (their DMA was off)
+        R32(0x04004314) = m[0xE89];
+        R32(0x04004308) = m[0xE88];               // this starts it, so take its first answers away but those that waited
+        for (u32 i = 0; i < 4; i++) if (i > 1 || !(m[0xE8A] >> (10 + i) & 1)) (void)R32(0x04004324 + 8 * (i < 3 ? i : 2));
+        R32(0x04004318) = 0x8000;
         if (ok) R32(DSI7_LOADED) = 1;
 #endif
         // (a FIFO with words in it is not empty: a send FIFO IRQ pending with them came from this program's

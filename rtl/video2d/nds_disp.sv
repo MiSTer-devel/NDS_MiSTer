@@ -5,11 +5,14 @@
 // Per line, in system clocks:
 //   0     VCOUNT advances, HBlank flag clears, windows' vertical state, VBlank at 192 (flag, IRQ,
 //         DMA, capture end), VBlank end at 262, display-start DMA on lines 2..193, VCount match
-//   1608  HBlank flag and IRQ, then the line's register work: pre-draw updates, copy of each
-//         engine's state, post-draw updates (before an interrupt handler can write the next line's
-//         reference points), start of its jobs (BG of line n for A then B, OBJs of line n+1 beside them)
-// A line's pixels come out during the next line. If the engine is still busy at the next HBlank
-// (slow VRAM), the register work waits; a line whose HBlank comes while another still waits is
+//   0     OAM is copied for the OBJs of the next line
+//   1534  the line's register work: pre-draw updates, copy of each engine's state, post-draw updates, start
+//         of its jobs (BG of line n for A then B, OBJs of line n+1 beside them). A DS has sent a line's last
+//         pixel by now (lat2d: a write at 1,532 shows in the next line only). The copy is done before the
+//         HBlank, as some games write the next line's registers as soon as they see its flag
+//   1608  HBlank flag, IRQ and DMA
+// A line's pixels come out during the next line. If the engine is still busy at the next line's 1534
+// (slow VRAM), the register work waits; a line whose turn comes while another still waits is
 // not drawn, though its registers still update. An HBlank DMA must not change what the line is still
 // drawn from: hb_regs and hb_mem tell sys_dma when it may write, at the latest at the next HBlank.
 //
@@ -95,9 +98,9 @@ module nds_disp
 	output logic        hurry2d,   // the BG job has run HURRY_AT clocks and is still busy
 	output logic        hurry2d_a  // copy of hurry2d for nds_blk_arb alone (timing)
 );
-	// HBlank (flag, IRQ, DMA, register snapshot) is 1,608 system clocks into the line: a DS raises
+	// HBlank (flag, IRQ, DMA) is 1,608 system clocks into the line: a DS raises
 	// its flag 22-26 clocks after the 48 + 256 x 6 = 1,584 that the dot timing suggests.
-	localparam int LINE = 4260, HBL = 3216;
+	localparam int LINE = 4260, PRE = 3068, HBL = 3216;
 
 	// ---------------------------------------------------------------- timing
 	logic [12:0] hc;
@@ -120,6 +123,7 @@ module nds_disp
 	always_comb for (int c = 0; c < 2; c++) vmatch[c] = {dstat[c][7], dstat[c][15:8]};
 
 	wire         t_line = hc == 13'd0;
+	wire         t_pre = hc == PRE[12:0];  // the register work
 	wire         t_hbl = hc == HBL[12:0];
 	logic        mm_on;  // main memory display: the DMA runs in this frame
 
@@ -442,6 +446,7 @@ module nds_disp
 	assign st_eng  = ld_eng;
 	assign st_addr = ld_word;
 	logic bg_start, obj_start, bg_eng, obj_eng, bg_slot, obj_slot;
+	logic oam_go, oam_odd;  // the OBJ list for the next line is read
 	logic [7:0] bg_line, obj_line;
 	logic [1:0] jobs_left;  // BG jobs to start (A, B)
 	logic [1:0] ojobs_left;
@@ -564,6 +569,7 @@ module nds_disp
 		dma_dstop  <= 1'b0;
 		dma_mmstop <= 1'b0;
 		line_start <= 1'b0;
+		oam_go     <= 1'b0;
 		bg_start   <= 1'b0;
 		obj_start  <= 1'b0;
 		ld_v       <= 1'b0;
@@ -668,6 +674,8 @@ module nds_disp
 					dstat[1][0] <= 1'b0;
 				end
 				vc <= nv;
+				oam_go  <= nv < 9'd191 || nv == 9'd262;
+				oam_odd <= nv != 9'd262 && !nv[0];
 				for (int c = 0; c < 2; c++) begin
 					if (nv == vmatch[c]) begin
 						if (!dstat[c][2]) begin
@@ -922,16 +930,16 @@ module nds_disp
 				if (q == Q_RUN && !(hb_run || q_late))
 					hb_seen <= 1'b1;  // (a line skipped as late: its own start went at the HBlank)
 
-				if (t_hbl || (hb_seen && q != Q_RUN && !bg_busy && !bg_start)) hb_pend <= 1'b0;
+				if (t_pre || (hb_seen && q != Q_RUN && !bg_busy && !bg_start)) hb_pend <= 1'b0;
 
-				if (t_hbl && vc < 9'd192) begin
+				if (t_pre && vc < 9'd192) begin
 					hb_pend <= 1'b1;
 					hb_seen <= 1'b0;
 				end
 			end
-			// queue this HBlank's register work (after the sequencer, so a
-			// new HBlank wins over the one Q_IDLE takes this cycle)
-			if (t_hbl) begin
+			// queue this line's register work (after the sequencer, so a
+			// new line wins over the one Q_IDLE takes this cycle)
+			if (t_pre) begin
 
 				q_pend      <= 1'b1;
 				q_pend_line <= vc;
@@ -976,6 +984,8 @@ module nds_disp
 		.oam_waddr     (po_waddr),
 		.oam_wdata     (po_wdata),
 		.oam_be        (po_be),
+		.oam_go,
+		.oam_odd,
 		.bg_start,
 		.bg_eng,
 		.bg_line,
