@@ -21,7 +21,8 @@ module nds_dsp_stub (
 );
 	localparam logic [15:0] TABLE = 16'h0800;
 	typedef enum logic [3:0] { PDATA, PADR, PCFG, PSTS, PSEM, PMASK, PCLEAR, SEM, CMD0, REP0, CMD1, REP1, CMD2, REP2 } reg_t;
-	wire reg_t r = reg_t'(addr);
+	reg_t r;
+	assign r = reg_t'(addr);
 
 	logic [15:0] adr, cfg, mask;
 	logic        sem;           // semaphore 15

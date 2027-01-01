@@ -447,6 +447,15 @@ module gpu2d_bg
 
 	assign tc_vol = vol;
 
+	// a bitmap turned so far that a line crosses a row at least every four pixels. It changes only between two layers, when
+	// the pipeline is empty; a block that lands later gets a slot by the new rule, which its tag tells
+	logic [1:0] t_rows;
+	wire        steep = rc[15] ? rc < 16'hFFC0 : rc >= 16'h0040;
+	wire        bmp8 = c_kind == K_BMP8, bmpd = c_kind == K_BMPD;
+	always_ff @(posedge clk)
+		if (js == J_SETUP)
+			t_rows <= !steep ? 2'd0 : bmp8 && c_size == 2'd1 || bmpd && c_size == 2'd0 ? 2'd1 :
+				bmp8 && c_size[1] || bmpd && c_size != 2'd0 ? 2'd2 : 2'd0;
 	// (the map and texel caches give the halfword addressed: HALF)
 	gpu2d_cache #(
 		.IDXW(MAP_IDXW),
@@ -456,6 +465,7 @@ module gpu2d_bg
 	) u_mc (
 		.clk,
 		.idle    (js == J_IDLE),
+		.rows    (2'd0),
 		.gen     (c_gen),
 		.lgen    (l_gen),
 		.lvol    (vol),
@@ -482,10 +492,12 @@ module gpu2d_bg
 		.IDXW(TEX_IDXW),
 		.HASH(THASH),
 		.HALF(1),
-		.LGEN(CFL)
+		.LGEN(CFL),
+		.ROWS(1'b1)
 	) u_tc (
 		.clk,
 		.idle    (js == J_IDLE),
+		.rows    (t_rows),
 		.gen     (c_gen),
 		.lgen    (l_gen),
 		.lvol    (tc_vol),
@@ -516,6 +528,7 @@ module gpu2d_bg
 	) u_ec (
 		.clk,
 		.idle    (js == J_IDLE),
+		.rows    (2'd0),
 		.gen     (c_gen),
 		.lgen    (c_gen),
 		.lvol    (2'b00),

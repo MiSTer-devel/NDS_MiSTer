@@ -287,10 +287,14 @@ module sys_dma (
 	assign work_le = leave ? 8'hFF : lr_v ? 8'h3F : {{2{l_new}}, {3{lst == L_AW && l_rd}}, {3{lst == L_AW && l_rs}}};
 	assign work_wd = leave ? {rem_dec[19:0], e_dctl, d_nx, e_sctl, s_nx} :
 		{l_rem[19:0], lr_v ? wdata[22:21] : 2'd3, reg_rd[59:32], lr_v ? wdata[24:23] : 2'd3, reg_rd[27:0]};
+	// a start's units: 112 for the GX FIFO, for the camera 16, which a DSi moves before its ARM9 gets a turn
+	function automatic logic [6:0] chunk(input logic [2:0] m);
+		return m == 3'd5 ? 7'd16 : 7'd112;
+	endfunction
 	always_ff @(posedge clk)
 		if (leave || l_new)
-			side[leave?ek : lk] <= leave ? {e_s32, e_rep, e_irq, rem_dec[20], stop ? 7'd112 : chk_dec}
-				: {cnt_rd[26], cnt_rd[25], cnt_rd[30], l_rem[20], 7'd112};
+			side[leave?ek : lk] <= leave ? {e_s32, e_rep, e_irq, rem_dec[20], stop ? chunk(mode[ek]) : chk_dec}
+				: {cnt_rd[26], cnt_rd[25], cnt_rd[30], l_rem[20], chunk(mode[lk])};
 
 	logic [7:0] fin;  // the finish IRQs
 	always_ff @(posedge clk) begin

@@ -20,7 +20,7 @@ The core has an open source BIOS built in, so games run without any BIOS files. 
 
 ## Games
 
-Encrypted and decrypted dumps both work. DSi games are picked from the same list as the others. Games that need the camera don't work.
+Encrypted and decrypted dumps both work. DSi games are picked from the same list as the others. Games that use the camera start, but it only shows black.
 
 Games up to 466 MB load directly. Full 512 MB files, such as Pokémon Black 2 and White 2, take about five minutes. A trimmed copy loads at once.
 

@@ -17,6 +17,8 @@
 //   cam_t      0          2^20                                2^22
 //   cam_irq    |                                              |
 //   cam_go     ___________|_|_|_|_|_|_|__(DMA done)___________
+//
+// It is spread over the time, as a real camera's: a game must be able to work meanwhile.
 module nds_dsi (
 	input  logic        clk,
 	input  logic        rst,
@@ -33,7 +35,7 @@ module nds_dsi (
 	output logic [11:2] s_addr,
 	output logic [31:0] s_wdata,
 	input  logic [ 3:0] en,      // the channels run
-	output logic        cam_go,  // the DMA may fetch 112 words from the camera
+	output logic        cam_go,  // the DMA may fetch 16 words from the camera
 	output logic        cam_irq,
 	output logic        dsp_irq
 );
@@ -131,10 +133,12 @@ module nds_dsi (
 	logic        cam_send;
 	logic [ 1:0] cam_ch;          // the channel that fetches the pictures
 	logic        cam_en;
+	logic        cam_vga;         // a picture of more than 49,152 words: four times as fast, to be done in time
 	always_ff @(posedge clk) begin
 		cam_t   <= cam_t + 22'd1;
 		cam_irq <= cam_t == 22'd0 && cam_ie;
-		cam_go  <= cam_t[10:0] == 11'd0 && cam_send;
+		cam_go  <= cam_t[7:0] == 8'd0 && (cam_vga || cam_t[9:8] == 2'd0) && cam_send;
+		if (s == 3'd3 && mode == 3'd5) cam_vga <= q[27:16] != 12'd0 || &q[15:14];
 		cam_en  <= en[cam_ch];
 		if (cam_t[19:0] == 20'd0 && cam_t[21:20] <= 2'd1) cam_send <= cam_t[20] && cam_on;
 		else if (cam_en && !en[cam_ch]) cam_send <= 1'b0;

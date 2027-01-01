@@ -371,6 +371,7 @@ module gpu2d_obj
 	) u_tc (
 		.clk,
 		.idle    (os == O_IDLE),
+		.rows    (2'd0),
 		.gen     (c_gen),
 		.lgen    (c_gen),
 		.lvol    (2'b00),
@@ -400,6 +401,7 @@ module gpu2d_obj
 	) u_ec (
 		.clk,
 		.idle    (os == O_IDLE),
+		.rows    (2'd0),
 		.gen     (c_gen),
 		.lgen    (c_gen),
 		.lvol    (2'b00),
