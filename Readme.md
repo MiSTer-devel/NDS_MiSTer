@@ -1,68 +1,81 @@
 # Nintendo DS for MiSTer
 
-A port of [openfpga-NintendoDS](https://github.com/GuardianSoul/openfpga-NintendoDS) by GuardianSoul.
-
+Plays Nintendo DS games, and DSi games that were sold as downloads (DSiWare). It is a port of [openfpga-NintendoDS](https://github.com/GuardianSoul/openfpga-NintendoDS) by GuardianSoul.
 
 ## Setting up
 
-Any MiSTer with a 32 MB SDRAM module or larger. Put these into `games/NDS`:
+You need a MiSTer with a 32 MB SDRAM module or larger. DSi games need 64 MB or more.
+
+Put your games into `games/NDS`. The other files are optional and go into the same folder:
 
 | File | What it is |
 | --- | --- |
-| `*.nds` | games |
-| `boot0.rom` | DS ARM9 BIOS, 4 KB (optional) |
-| `boot1.rom` | DS ARM7 BIOS, 16 KB (optional) |
-| `boot2.rom` | font for DSi games, comes with the core (needed by some of them) |
-| `boot1.vhd` | Image for BIOS settings storage, 256 KB blank file (optional) |
+| `*.nds` | your games |
+| `boot2.rom` | font that some DSi games need, in [`releases`](releases) |
+| `boot1.vhd` | keeps the DS's own settings, a blank one is in [`releases`](releases) |
+| `boot0.rom` | DS ARM9 BIOS, 4 KB |
+| `boot1.rom` | DS ARM7 BIOS, 16 KB |
 
-The built-in BIOS needs no files. *System → BIOS* on *Auto* uses the BIOS files if present. Choose *Built-in* to use the open source BIOS even with files. The choice takes effect on reset. Changing *Boot To* resets the DS.
+The core has an open source BIOS built in, so games run without any BIOS files. *System → BIOS* on *Auto* uses your files if they are there, and *Built-in* ignores them. The choice takes effect on reset. Changing *Boot To* resets the DS by itself. *Boot To → DS Menu* needs both real BIOS files and a firmware dump from a DS, saved as `boot1.vhd`.
 
-Encrypted and decrypted dumps both work.
+## Games
 
-DSi games that were sold as downloads (DSiWare) are picked like the others. They need a 64 MB SDRAM module or larger. Games that need the camera don't work.
+Encrypted and decrypted dumps both work. DSi games are picked from the same list as the others. Games that need the camera don't work.
 
-Games up to 466 MB load directly. Full 512 MB files, such as Pokémon Black 2 and White 2, take about five minutes; a trimmed copy loads at once.
+Games up to 466 MB load directly. Full 512 MB files, such as Pokémon Black 2 and White 2, take about five minutes. A trimmed copy loads at once.
 
 ## Save states
 
-Pick a *State Slot* on the main page, then *Save State* or *Load State*. On the keyboard, F1 to F4 load slots 1 to 4. Hold Alt with the same keys to save.
+Pick a *State Slot* on the main page, then *Save State* or *Load State*. On the keyboard, F1 to F4 load slots 1 to 4, and Alt with the same keys saves to them.
 
 ## Display Options
 
 | Setting | Choices |
 | --- | --- |
 | Screen Layout | Side by Side, Stacked, Single, or HDMI+Analog for one screen on each output |
-| Screen Sizes | Equal or Large + Small |
-| Primary Screen | Top or Bottom. Picks the first, large or single screen, or the one on HDMI |
+| Screen Sizes | Equal, or Large + Small |
+| Primary Screen | Top or Bottom: the screen that comes first, is large, is shown alone or goes to HDMI, depending on the layout |
 | Screen Gap | None, or 8 to 96 pixels between the screens |
-| Screen Rotation | None, Left or Right for games played with the DS held like a book. D-pad and cursor turn too, unless *Rotate Controls* is off |
+| Screen Rotation | None, or Left or Right for games played with the DS held like a book. D-pad and cursor turn too, unless *Rotate Controls* is off |
 
-On a CRT use *Single* so one screen fills the picture in its right shape. *Side by Side* fits both on the CRT, but narrow. With Direct Video off, *HDMI+Analog* gives each display its own screen. The other layouts, rotation and the gap work on HDMI and on analog video with `vga_scaler=1`.
+### On a CRT
 
-With `direct_video=1`, *Direct Video Target* starts on *CRT* for native 15 kHz video. For a 31 kHz external scaler on the HDMI port, choose *Scaler*. This turns off the native analog output. The external scaler handles scaling and effects. On the RetroTINK-4K leave *Auto-Decimate* on *Infoframe* and *Auto-Crop* on, as the number of clocks per pixel depends on the layout.
+Use *Single*, so that one screen fills the picture in its right shape. *Side by Side* shows both, but narrow. With Direct Video off, *HDMI+Analog* gives each display its own screen.
 
-*Scaler* keeps its own layout and starts with both screens side by side. Pick *Both* or *Single* under *Screens*. With both screens, choose one of *Stacked*, *Large + Small* or *Screen Rotation* at a time so every pixel fits in 480 lines. The other choices grey out. All gaps up to 96 pixels fit. If saved settings combine these choices, rotation takes priority, then stacking. A single screen can always turn.
+The other layouts, rotation and the gap work on HDMI, and on analog video with `vga_scaler=1`.
 
-If the picture on a RetroTINK-4K narrows when the MiSTer menu opens, add `spd_quirk=2` under `[NDS]` in `MiSTer.ini` and reload the core. This keeps the DV1 picture information and stops the menu opening or closing from changing it.
+### With Direct Video
+
+With `direct_video=1`, *Direct Video Target* chooses what the HDMI port feeds:
+
+- *CRT*, the default, sends native 15 kHz video.
+- *Scaler* sends 31 kHz video to an external scaler, which then does the scaling and effects. The native analog output is off.
+
+*Scaler* has its own layout settings and starts with both screens side by side. *Screens* picks *Both* or *Single*. Only 480 lines are available, so with both screens you can use one of *Stacked*, *Large + Small* and *Screen Rotation* at a time, and the menu greys out the others. If your saved settings combine them, rotation wins, then stacking. Every gap fits, and a single screen can always turn.
 
 ## Controls
 
-The DS's buttons are mapped as usual, and the left stick is a second D-pad. Move the cursor on the bottom screen with the right stick or a mouse, and touch with a mouse button or the Touch button. *Touch Controls → Touch Stick* swaps the two sticks. With *Return to Center* the cursor follows the stick's position and goes back to the middle when you let go. *Stick Range* sets how far it goes.
+The DS's buttons are mapped as usual, and the left stick is a second D-pad. The right stick or a mouse moves the cursor on the bottom screen. The Touch button or a mouse button touches.
 
-| Button | Does |
+| Button | What it does |
 | --- | --- |
-| Touch | puts the pen down. While locked, hold to lift the pen and let go to put it down again |
-| Modifier + Touch | locks the pen down or releases it |
-| Swap / Peek | Tap to swap the screens, show the other one or make it large. Hold to switch only until you let go. |
-| Toggle Single Screen | switches between one screen and the chosen layout. With *Single* it switches to *Side by Side* |
-| Modifier + D-pad | moves the cursor |
-| Modifier + A | touches |
-| Modifier + B | blows into the microphone |
-| Modifier + X | closes the lid while held. *Lid* on the main page keeps it closed |
-| Modifier + Y, Modifier + Select | Swap / Peek, Toggle Single Screen |
+| Touch | Puts the pen down |
+| Swap / Peek | Tap to swap the screens. This shows the other screen in *Single*, and makes it the large one in *Large + Small*. Hold to switch only until you let go |
+| Toggle Single Screen | Switches between one screen and the chosen layout. If that is *Single*, it switches to *Side by Side* |
+| Modifier + D-pad | Moves the cursor |
+| Modifier + A | Touches |
+| Modifier + B | Blows into the microphone |
+| Modifier + X | Closes the lid while held. *Lid* on the main page keeps it closed |
+| Modifier + Y | Same as Swap / Peek |
+| Modifier + Select | Same as Toggle Single Screen |
+| Modifier + Touch | Turns Touch Lock on or off |
 
-With Touch Lock the cursor shows in red for a second, then stays hidden as you aim. Hold Touch to see the cursor and move the pen without dragging. The pen still moves even when only the top screen is shown. Resetting the DS, loading a game or restoring a state clears the lock.
+**Touch Lock** keeps the pen down for you, for games where you aim with the stylus. The cursor shows in red for a second, then hides while you aim. Hold Touch to lift the pen, see the cursor and move it without dragging, and let go to put the pen down again. The lock works even when only the top screen is shown. Resetting the DS, loading a game or restoring a state turns it off.
+
+**Touch Controls** in the menu has the stick settings. *Touch Stick* swaps the two sticks. With *Return to Center* the cursor follows the stick's position and goes back to the middle when you let go, and *Stick Range* sets how far it goes.
 
 ## GBA slot
 
-Some DS games look for a GBA game in the second slot. Use *System → Load GBA Game*, pick its save if needed, then reset. Pokémon games can move Pokémon out of a GBA save. Use the GBA core to play GBA games. With no GBA game picked, the slot holds a Rumble Pak for the games that support it.
+Some DS games look for a GBA game in the second slot. Pokémon games, for example, can move Pokémon out of a GBA save. Choose *System → Load GBA Game*, pick its save if needed, then reset.
+
+With no GBA game picked, the slot holds a Rumble Pak for the games that support it. To play GBA games themselves, use the GBA core.
