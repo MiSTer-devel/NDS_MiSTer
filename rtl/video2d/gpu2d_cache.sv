@@ -46,11 +46,12 @@ module gpu2d_cache
 	parameter bit TAG_DATA = 0,
 	parameter bit HALF     = 0,
 	parameter bit LGEN     = 0,
-	parameter bit ROWS     = 0
+	parameter bit ROWS     = 0,
+	parameter int RLO      = 2
 ) (
 	input  logic                                    clk,
 	input  logic                                    idle,     // owner idle: scrub
-	input  logic                              [1:0] rows,     // ROWS: a turned bitmap of 8 (1) or 16 (2) blocks a row
+	input  logic                              [1:0] rows,     // ROWS: 0, or a turned layer with 2^(rows + RLO) blocks a row, 16 at most
 	input  logic                           [GW-1:0] gen,      // gpu2d_cgen
 	input  logic                           [GW-1:0] lgen,     // LCDC blocks' generation
 	input  logic                              [1:0] lvol,     // engines with job-local BG
@@ -75,9 +76,9 @@ module gpu2d_cache
 );
 	localparam bit SEP_ENG = VLO <= 14;
 	localparam int TW = VLO - IDXW + (SEP_ENG ? 1 : 0) + (ROWS ? 6 : 0);
-	function automatic logic [TW-1:0] tag_of(input blk_t b);
+	function automatic logic [TW-1:0] tag_of(input blk_t b, input logic [1:0] r);
 		if (SEP_ENG) return TW'({b[14], b[VLO-1:IDXW]});
-		if (ROWS) return TW'({rows, rows != 2'd0 ? b[3:0] : 4'd0, b[VLO-1:IDXW]});
+		if (ROWS) return TW'({r, r != 2'd0 ? b[3:0] : 4'd0, b[VLO-1:IDXW]});
 		return TW'(b[VLO-1:IDXW]);
 	endfunction
 
@@ -94,7 +95,7 @@ module gpu2d_cache
 		end
 	// The RAMs hold a stalled lookup's address themselves (the M10K's address clock enable). The
 	// scrubber's index goes in only while idle, and hold is never high then or on the clock after.
-	wire [IDXW-1:0] a_idx = idx_of(a_blk);
+	wire [IDXW-1:0] a_idx = idx_of(a_blk, rows);
 
 	wire            c_ast = hold;
 
@@ -108,20 +109,21 @@ module gpu2d_cache
 	//   2: OBJ tiles. A row of a 64-wide OBJ takes eight blocks. Fold b[10:8] above those three
 	//      bits so that OBJs 8 KiB apart keep their rows (The Legend of Kage 2).
 	//   3: (IDXW EXTW, BG ext-palette cache) a block is one 16-colour group: ext_slot
-	// A line of a turned bitmap crosses up to 256 of its rows and needs one or two blocks of each, mostly those of the line
-	// before. With `rows` a slot is a row, so they don't evict each other. The tag then has the block's place in the
+	// A line of a turned bitmap crosses up to 256 of its rows, one of a turned map that is shrunk up to 64, and needs one or
+	// two blocks of each, mostly those of the line before. With `rows` a slot is a row, so they don't evict each other. The tag then has the block's place in the
 	// row, and `rows` itself.
 	//   4: (IDXW 8, BG texel cache) each bit is one of b[7:0] ^ some of b[14], b[11:8], so the tag
 	//      still identifies the block; tiles a power of two apart do not meet on one slot, nor do the
 	//      rows of a turned map 128 bytes wide, blocks 4 apart (b[8] is in three bits for that)
-	function automatic logic [IDXW-1:0] idx_of(input blk_t b);
+	function automatic logic [IDXW-1:0] idx_of(input blk_t b, input logic [1:0] r);
 		logic [3*IDXW-1:0] w;
 		logic [IDXW-1:0] c0, c1;
 		w  = (3 * IDXW)'(b);
 		c0 = w[IDXW-1:0];
 		c1 = w[2*IDXW-1:IDXW];
-		if (ROWS && rows == 2'd1) return b[3+:IDXW];
-		if (ROWS && rows == 2'd2) return b[4+:IDXW];
+		if (ROWS && r == 2'd1) return b[1+RLO+:IDXW];
+		if (ROWS && r == 2'd2) return b[2+RLO+:IDXW];
+		if (ROWS && r == 2'd3) return b[3+RLO+:IDXW];
 		if (HASH == 1 && IDXW == 6)
 			return c0 ^ IDXW'({b[12] ^ b[10] ^ b[8] ^ b[6], b[11] ^ b[9] ^ b[7], b[14] ^ b[9] ^ b[8], b[13] ^ b[7], b[6], b[14]});
 		if (HASH == 2 && IDXW == 8) return c0 ^ IDXW'({b[15:14], b[10:8], b[13:11]});
@@ -139,8 +141,12 @@ module gpu2d_cache
 			});
 		return c0 ^ c1;
 	endfunction
+	// `rows` may change while a block lands. All of it goes where its first beat went
+	logic [1:0] f_rows_q;
+	wire  [1:0] f_rows = fill_first ? rows : f_rows_q;
+	always_ff @(posedge clk) if (fill_we) f_rows_q <= f_rows;
 	logic [IDXW-1:0] fidx;
-	assign fidx = idx_of(fill_blk);
+	assign fidx = idx_of(fill_blk, f_rows);
 
 	logic [GX+TW-1:0] tag_q;
 	logic [     63:0] q_c;  // the data RAM's word
@@ -163,7 +169,7 @@ module gpu2d_cache
 			assign s_we  = !fill_we && scrub_v && g_old && tag_q[GX+TW-1:TW] != '0;
 			assign d_we  = fill_we || s_we;
 			assign d_wa  = fill_we ? {fidx, fill_beat} : scrub_q;
-			assign d_wd  = {16'(fill_we ? {gsel(fill_blk), tag_of(fill_blk)} : '0), fill_data};
+			assign d_wd  = {16'(fill_we ? {gsel(fill_blk), tag_of(fill_blk, f_rows)} : '0), fill_data};
 			gpu2d_ram_as #(
 				.W (80),
 				.AW(IDXW + 2)
@@ -213,10 +219,10 @@ module gpu2d_cache
 			always_comb begin
 				tag_we = fill_we && (fill_last || fill_first);
 				tag_wa = fidx;
-				tag_wd = fill_last ? {gsel(fill_blk), tag_of(fill_blk)} : '0;
+				tag_wd = fill_last ? {gsel(fill_blk), tag_of(fill_blk, f_rows)} : '0;
 				if (!tag_we && inv_v) begin
 					tag_we = 1'b1;
-					tag_wa = idx_of(inv_blk);
+					tag_wa = idx_of(inv_blk, rows);
 					tag_wd = '0;
 				end  // the scrub read of the last clock: retire it if it is an older generation
 				else if (!tag_we && scrub_v && g_old && tag_q[GX+TW-1:TW] != '0) begin
@@ -246,7 +252,7 @@ module gpu2d_cache
 
 	// gsel(q_blk) as a choice between the two compares
 	wire q_lsel = LGEN && (q_blk[17:15] == SP_LCDC || (q_blk[17:15] == SP_BG && lvol[q_blk[14]]));
-	assign hit     = ((q_lsel ? g_lcl : g_cur) && tag_q[TW-1:0] == tag_of(q_blk));
+	assign hit     = ((q_lsel ? g_lcl : g_cur) && tag_q[TW-1:0] == tag_of(q_blk, rows));
 	assign cur_blk = q_blk;
 
 endmodule

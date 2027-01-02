@@ -8,6 +8,7 @@
 //               another file of this name; the DSi games' ARM7 program looks whether it is a font
 //   index 1     game; Main writes it straight into DDR3 at 0x22E00000, or sends one that is too long for that
 //   index 5     GBA game for the second slot, likewise at 0x3E000000
+//   index 255   cheats (nds_cheats)
 //   image 0     the game's save, mounted by Main with the game
 //   image 1     firmware, 128 or 256 KiB (boot1.vhd); a blank one gets default settings and keeps changes
 //   image 2     the GBA game's save
@@ -40,6 +41,9 @@ module nds_system #(
 	input  logic        set_lower,
 	input  logic        set_center,   // the touch cursor goes back to the middle with the stick
 	input  logic [ 2:0] set_range,    // and how far it goes: 100, 125, 150, 175, 200 %
+	input  logic [ 1:0] set_gyro,     // a controller's gyro moves the cursor: off, slow, normal, fast
+	input  logic        set_tilt,     // sideways by tilting it like a steering wheel, not by turning it
+	input  logic [ 1:0] set_pad,      // a PlayStation touchpad is a mouse, a pointer, or the touch screen
 	input  logic        set_menu,     // start with the DS's own menu
 	input  logic        set_open,     // the built-in BIOS, also with BIOS files
 	input  logic        set_lid,      // the lid is closed
@@ -164,7 +168,8 @@ module nds_system #(
 	logic        too_big;  // the used part has no room
 	wire  [31:0] dl_word = {ioctl_dout, bios_d[31:16]};
 	wire         ld_full = too_big || ld_n[28:20] == (gba_have ? ROOM_GBA[28:20] : ROOM[28:20]);
-	assign ioctl_wait = ld_req || bios_busy;
+	logic        ch_file, ch_wait;  // cheats, which the DS runs on with; the last ones are in use
+	assign ioctl_wait = ld_req || bios_busy || ch_wait;
 	always_ff @(posedge clk) begin
 		dl_q    <= ioctl_download;
 		bios_wr <= 1'b0;
@@ -384,7 +389,7 @@ module nds_system #(
 			default: ;
 		endcase
 		// (another GBA game overwrites the one in use)
-		if (rst || restart || (ioctl_download && (ioctl_index[5:0] != 6'd5 || gba_on)) || pwr_off || gba_start || menu_q != set_menu ||
+		if (rst || restart || (ioctl_download && !ch_file && (ioctl_index[5:0] != 6'd5 || gba_on)) || pwr_off || gba_start || menu_q != set_menu ||
 			img_mounted[1:0] != 2'd0) begin
 			bs     <= B_WAIT;
 			hd_req <= 1'b0;
@@ -470,8 +475,18 @@ module nds_system #(
 		.hb,
 		.vb
 	);
+	logic signed [12:0] gyro_x, gyro_y;
+	logic               pad_on, pad_down;
+	logic        [11:0] pad_x, pad_y;
 	nds_controls u_controls (
 		.clk,
+		.gyro_x,
+		.gyro_y,
+		.set_pad,
+		.pad_on,
+		.pad_down,
+		.pad_x,
+		.pad_y,
 		.rst,
 		.unlock   (ds_rst || st_note == 3'd2),
 		.frame,
@@ -610,6 +625,12 @@ module nds_system #(
 	logic [15:2] wl_addr;
 	logic [ 3:0] wl_be;
 	logic [31:0] wl_wdata, wl_rdata;
+	logic        mn_req, mn_we, mn_ack;  // ... and with what else Main brings (nds_main)
+	logic [15:2] mn_addr;
+	logic [ 3:0] mn_be;
+	logic [31:0] mn_wdata;
+	logic [11:0] mic;
+	logic        mic_use;
 	logic [31:0] mr_wdata, mr_rdata, vm_wdata, vm_rdata, cw_data, fr_wdata, fr_rdata, sr_rdata, rg_wdata, rg_rdata;
 	logic        cw_valid, sd_cw_ack, st_cw_ack, vm_req, vm_we, vm_blk, vm_half, vm_ack, vm_rvalid, hurry2d, sd_ready;
 	logic [23:0] cw_addr, rg_waddr, rg_raddr;
@@ -630,6 +651,10 @@ module nds_system #(
 		rum_t  <= ds_rst ? 22'd0 : rum_tick ? '1 : rum_t - 22'(rumble);
 		rumble <= rum_t > 22'd1;
 	end
+	logic        ch_on, ch_busy;
+	logic [ 3:0] ch_we;
+	logic [11:2] ch_addr;
+	logic [15:0] ch_d;
 	logic        fs_req, fs_we, fs_ack;
 	logic [23:2] fs_addr;
 	logic [ 3:0] fs_be;
@@ -833,16 +858,72 @@ module nds_system #(
 		.wl_wdata,
 		.wl_ack,
 		.wl_rdata,
+		.mic,
+		.mic_use,
 		.aud_step,
 		.aud_l      (ds_l),
 		.aud_r      (ds_r),
 		.rs_pend    (1'b0),
 		.ss_busy    (),
+		.ch_on      (ch_on && !dsi_game),  // (there a stray code could reach the save and our ARM7 program)
+		.ch_busy,
 		.pwr_off,
 		.gba_start,
 		.no_key,
 		.running    (),
 		.hurry2d
+	);
+
+	// ---------------------------------------------------------------- microphone, gyro and touchpad, by Main
+	nds_main u_main (
+		.clk,
+		.rst     (ds_rst),
+		.frame,
+		.set_gyro,
+		.set_tilt,
+		.set_pad,
+		.mic_use,
+		.mic,
+		.gyro_x,
+		.gyro_y,
+		.pad_on,
+		.pad_down,
+		.pad_x,
+		.pad_y,
+		.wf_req  (wl_req),
+		.wf_we   (wl_we),
+		.wf_addr (wl_addr),
+		.wf_be   (wl_be),
+		.wf_wdata(wl_wdata),
+		.wf_ack  (wl_ack),
+		.wl_req  (mn_req),
+		.wl_we   (mn_we),
+		.wl_addr (mn_addr),
+		.wl_be   (mn_be),
+		.wl_wdata(mn_wdata),
+		.wl_ack  (mn_ack),
+		.wl_rdata
+	);
+
+	// ---------------------------------------------------------------- cheats
+	nds_cheats u_cheats (
+		.clk,
+		.rst,
+		.ds_rst,
+		.restored(st_note == 3'd2),
+		.frame,
+		.busy    (ch_busy),
+		.download(ioctl_download),
+		.index   (ioctl_index),
+		.wr      (ioctl_wr),
+		.addr    (ioctl_addr),
+		.d       (ioctl_dout),
+		.mine    (ch_file),
+		.hold    (ch_wait),
+		.run     (ch_on),
+		.we      (ch_we),
+		.a       (ch_addr),
+		.q       (ch_d)
 	);
 
 	// ---------------------------------------------------------------- save states
@@ -997,7 +1078,10 @@ module nds_system #(
 		.ld_data (bios_7 && bios_a == 12'd7 ? 32'hEA00_37F7 : bios_d),
 		.ld_busy (bios_busy),
 		.use_7   (use_bios[1]),
-		.use_9   (use_bios[0])
+		.use_9   (use_bios[0]),
+		.ch_we,
+		.ch_addr,
+		.ch_d
 	);
 
 	nds_ddr3 u_ddr3 (
@@ -1042,12 +1126,12 @@ module nds_system #(
 		.ss_ack   (dd_ss_ack),
 		.ss_rvalid(dd_ss_rvalid),
 		.ss_rdata (dd_ss_rdata),
-		.wl_req   (wl_req && !ds_rst),
-		.wl_we,
-		.wl_addr,
-		.wl_be,
-		.wl_wdata,
-		.wl_ack,
+		.wl_req   (mn_req && !ds_rst),
+		.wl_we    (mn_we),
+		.wl_addr  (mn_addr),
+		.wl_be    (mn_be),
+		.wl_wdata (mn_wdata),
+		.wl_ack   (mn_ack),
 		.wl_rdata,
 		.fs_req   (fs_req && !ds_rst),
 		.fs_we,

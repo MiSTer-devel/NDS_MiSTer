@@ -16,10 +16,10 @@ module nds_tdp_ram #(
 	output logic [  31:0] a_q,
 	input  logic [AW-1:0] b_addr,
 	input  logic          b_astall,  // high: port B keeps its registered address and reads it again
+	input  logic [   3:0] b_we,
+	input  logic [  31:0] b_d,
 	output logic [  31:0] b_q
 );
-	localparam logic [ 3:0] b_we = 4'd0;
-	localparam logic [31:0] b_d  = 32'd0;
 `ifdef ALTERA_RESERVED_QIS
 	altsyncram #(
 		.operation_mode                    ("BIDIR_DUAL_PORT"),

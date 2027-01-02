@@ -50,6 +50,7 @@ module gpu2d_bg
 	// fills: request per cache (0 map, 1 texel, 2 ext palette)
 	output logic  [4:0] fill_req,   // [3], [4]: texel and ext palette prefetch, never stall
 	output blk_t  [4:0] fill_blk,   // the block each request asks for
+	output logic        map_rows,   // a turned map: a map block's neighbour isn't wanted
 	input  logic        pf_ack,     // prefetch taken (or dropped as already in flight)
 	input  logic        pp_ack,     // the palette's
 	input  logic  [2:0] fill_we,
@@ -449,23 +450,31 @@ module gpu2d_bg
 
 	// a bitmap turned so far that a line crosses a row at least every four pixels. It changes only between two layers, when
 	// the pipeline is empty; a block that lands later gets a slot by the new rule, which its tag tells
-	logic [1:0] t_rows;
+	logic [1:0] t_rows, m_rows;
 	wire        steep = rc[15] ? rc < 16'hFFC0 : rc >= 16'h0040;
 	wire        bmp8 = c_kind == K_BMP8, bmpd = c_kind == K_BMPD;
+	// the same for a map, if it crosses one of its rows at least every 16 pixels
+	wire        msteep = rc[15] ? rc < 16'hFF80 : rc >= 16'h0080;
 	always_ff @(posedge clk)
 		if (js == J_SETUP)
 			t_rows <= !steep ? 2'd0 : bmp8 && c_size == 2'd1 || bmpd && c_size == 2'd0 ? 2'd1 :
 				bmp8 && c_size[1] || bmpd && c_size != 2'd0 ? 2'd2 : 2'd0;
+	always_ff @(posedge clk)
+		if (js == J_SETUP)
+			m_rows <= !msteep ? 2'd0 : c_kind == K_EXT16 ? c_size : c_kind == K_AFF && c_size != 2'd0 ? c_size - 2'd1 : 2'd0;
+	assign map_rows = m_rows != 2'd0;
 	// (the map and texel caches give the halfword addressed: HALF)
 	gpu2d_cache #(
 		.IDXW(MAP_IDXW),
 		.HASH(1),
 		.HALF(1),
-		.LGEN(CFL)
+		.LGEN(CFL),
+		.ROWS(1'b1),
+		.RLO (0)
 	) u_mc (
 		.clk,
 		.idle    (js == J_IDLE),
-		.rows    (2'd0),
+		.rows    (m_rows),
 		.gen     (c_gen),
 		.lgen    (l_gen),
 		.lvol    (vol),

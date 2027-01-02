@@ -2,6 +2,7 @@
 //
 //   byte 0x00000  shared work RAM, 32 KiB       0x18000  ARM7 BIOS, 16 KiB
 //        0x08000  ARM7 work RAM, 64 KiB         0x1C000  ARM9 BIOS, 4 KiB
+//                                               0x1D000  cheats: program (in the bitstream) and list, 4 KiB
 //                                               0x1E000  boot program, 8 KiB (in the bitstream)
 //
 // nds_top copies the BIOSes and the boot program from its boot image port (sr_*) to these places at every
@@ -48,6 +49,10 @@ module nds_wram (
 	output logic        ld_busy = 1'b0,
 	input  logic        use_7,      // the DS starts with the file's BIOS
 	input  logic        use_9,
+	// the cheat list, a halfword for the lanes in ch_we, at any time
+	input  logic [ 3:0] ch_we,
+	input  logic [11:2] ch_addr,
+	input  logic [15:0] ch_d,
 	// SDRAM: a word, held until ack; a read's word with it
 	input  logic        hi_ready,   // it answers
 	output logic        moved = 1'b0,  // the save state program is in place: the DS may run
@@ -72,6 +77,7 @@ module nds_wram (
 	wire         sr_bios = !sr_sel[1];
 	logic [16:2] mv = 15'd0;  // the word that moves, up to the ARM9 BIOS's end
 	logic [ 1:0] mv_s = 2'd0;
+	wire         ch_go = |ch_we && moved;
 	localparam logic [16:2] MV_END = 15'(32'h1D000 >> 2);
 	function automatic logic [20:2] bios_at(input logic is_7, input logic file, input logic [13:2] a);
 		bios_at = is_7 ? {5'b01011, file, !file, a} : {8'b01011110, file, a[11:2]};
@@ -86,8 +92,10 @@ module nds_wram (
 		.a_we    (start && fr_we && !fr_hi ? fr_be : 4'd0),
 		.a_d     (fr_wdata),
 		.a_q,
-		.b_addr  (moved ? {4'b1111, sr_addr[12:2]} : mv),
+		.b_addr  (ch_go ? {5'b11101, ch_addr} : moved ? {4'b1111, sr_addr[12:2]} : mv),
 		.b_astall(1'b0),
+		.b_we    (ch_go ? ch_we : 4'd0),
+		.b_d     ({2{ch_d}}),
 		.b_q
 	);
 
@@ -120,7 +128,7 @@ module nds_wram (
 			left <= left - 2'd1;
 			w    <= w + 2'd1;
 		end
-		sr_ack <= sr_req && !sr_ss && !sr_bios && !sr_ack && moved;
+		sr_ack <= sr_req && !sr_ss && !sr_bios && !sr_ack && moved && !ch_go;
 		hi_s   <= 1'b0;
 
 		if (hi_ack) hi_req <= 1'b0;

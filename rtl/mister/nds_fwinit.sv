@@ -2,7 +2,8 @@
 // The WiFi start values are from melonDS src/SPI_Firmware.cpp, Copyright 2016-2026 melonDS team, GPL-3.0-or-later.
 //
 // The firmware image for a DS without one, or with a blank file: the user settings and the WiFi calibration, which
-// games check before they use the radio. No access point is set and there is no program, so no menu of the DS's own.
+// games check before they use the radio, and as the first connection the access point that Main provides. There is no
+// program, so no menu of the DS's own.
 // Words 0 to 127 are the image's first 512 bytes, 128 to 511 its last 1,536: three access points, a free page, the
 // user settings twice. What lies between them is not written.
 module nds_fwinit (
@@ -83,7 +84,15 @@ module nds_fwinit (
 				7'd76: d = 32'h1408_033E;
 				default: ;
 			endcase
-		else if (n[8:7] == 2'd1 || n[8:6] == 3'd4)
+		else if (n[8:6] == 3'd2)
+			case (n[5:0])
+				6'd16: d = 32'h5453694D;  // name: MiSTer. Open, addresses by DHCP
+				6'd17: d = 32'h00007265;
+				6'd59: d = 32'h01000000;  // set
+				6'd63: d = 32'h08980000;  // checksum
+				default: d = 32'd0;
+			endcase
+		else if (n[8:6] == 3'd3 || n[8:6] == 3'd4)
 			case (n[5:0])
 				6'd57: d = 32'hFF00_0000;  // not set
 				6'd63: d = 32'hF00A_0000;  // checksum

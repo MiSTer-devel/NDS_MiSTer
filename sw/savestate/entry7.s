@@ -12,7 +12,7 @@ entry7:
         ldr     r8, [r8, #0x1C]
         and     r8, r8, #0x380000       @ the cheats' trap alone (nds_ss ctrap): their own program
         cmp     r8, #0x200000
-        moveq   pc, #0x18000
+        moveq   pc, #0xA000
         ldr     r13, =SS7
         stmia   r13, {r0-r7}
         add     r10, r13, #32

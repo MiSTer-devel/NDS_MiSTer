@@ -10,8 +10,10 @@
 //   [7:4] 512 KiB page on the VRAM port (0: VRAM, 8-15 then 1-7: the state buffer)
 //   [14:8] page of the 3D register window  [15] hold the lid closed
 //   [27:16] with done: state size in 2 KiB pages
+//   [28] ctrap is taken
 // Read (rd_bits): [0] save asked  [1] load asked  [2] the DS sleeps  [3] trap  [4] running  [5] ctrap
-// [6] con. ctrap (cheats) is never raised here.
+// [6] cheats on. ctrap is the FIQ of the ARM7 alone, for the cheats' program (sw/cheats): at each VBlank while
+// there is a list and the DS is awake.
 //
 // No load is trapped while the card is in its KEY1 start-up. A load asked while the host holds the core in
 // reset, or while the DS is still starting, is answered OK at once and stays asked until the DS takes it or is reset.
@@ -35,6 +37,7 @@ module nds_ss (
 	input  wire        svw,    // the save is not on storage yet: no trap for a save
 	input  wire        k1,     // the card has not reached data mode (KEY1)
 	input  wire        st,     // the DS is starting
+	input  wire        ch_on,  // cheats: a list is there
 	output reg         lid = 1'b0,
 	output reg         trap = 1'b0,
 	output reg         ctrap = 1'b0,
@@ -61,8 +64,6 @@ module nds_ss (
 	output reg         prog = 1'b0,
 	output wire  rd_run  // a save is done: the host's read starts at the buffer
 );
-	localparam logic chen = 1'd0;
-
 	// clob: the state's read, or the host's slot read, took the ring from a flush the host had not taken up.
 	// The flush runs again when the host does ("tack")
 	reg clob = 1'b0, tack_d = 1'b0;
@@ -86,9 +87,8 @@ module nds_ss (
 		.d  ({isl, busy || held}),
 		.q  ({asl, ask})
 	);
-	reg  con = 1'b0;
-	wire ch = 1'b0;
-	assign rd_bits = {con, ctrap, run, trap, slp, ask && asl, ask && !asl};
+	wire ch = sel && io_be[3] && io_wdata[28];
+	assign rd_bits = {ch_on, ctrap, run, trap, slp, ask && asl, ask && !asl};
 	wire
 		hc0 = io_req && io_we && io_cpu && io_addr[23:2] == 22'h0000C0 && io_be[1] && io_wdata[15:8] == 8'hC0;
 	always @(posedge clk) begin
@@ -107,8 +107,7 @@ module nds_ss (
 			if (io_be[1]) {lid, gxpage} <= io_wdata[15:8];
 			if (io_be[3] && !ch) size <= io_wdata[27:16];
 		end
-		if (ch) con <= 1'b1;
-		ctrap <= (ctrap || con && chen && vbl && !slp && !off) && !ch && !rst;
+		ctrap <= (ctrap || ch_on && vbl && !slp && !off) && !ch && !rst;
 		// The host has taken the answer
 		if (!ask) begin
 			fin <= 1'b0;

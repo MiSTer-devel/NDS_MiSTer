@@ -11,6 +11,8 @@
 // the lower screen hidden. Hold Touch to lift it. With Return to Center the stick's place is the cursor's,
 // and the middle when it is let go. A tap of Swap Screen stays; held, it shows the other screen until it is let go.
 // When the picture is turned, D-pad and cursor turn with it: up stays up for the player.
+// A controller's gyro moves the cursor too, but not with Alt held: so the player can turn back to the middle. A place on
+// a PlayStation touchpad can be a place on the lower screen (set_pad 1, press it to touch; 2, a finger there touches).
 module nds_controls (
 	input  logic        clk,
 	input  logic        rst,
@@ -22,6 +24,13 @@ module nds_controls (
 	input  logic [15:0] stick_pad,   // as a D-pad
 	input  logic [ 1:0] turn,        // the picture: 1 turned left, 2 right
 	input  logic [24:0] mouse,       // hps_io's ps2_mouse
+	input  logic signed [12:0] gyro_x,  // since the last frame, in 1/16 pixel
+	input  logic signed [12:0] gyro_y,
+	input  logic [ 1:0] set_pad,     // menu: what the touchpad is; 0 a mouse, and nothing comes here
+	input  logic        pad_on,      // a finger is there
+	input  logic        pad_down,    // the pad is pressed
+	input  logic [11:0] pad_x,
+	input  logic [11:0] pad_y,
 	input  logic [ 1:0] set_mode,    // menu: side by side, stacked, toggle, or one screen each
 	input  logic        set_sizes,   // menu: a large and a small screen, when both are shown
 	input  logic        set_lower,   // menu: the lower screen is the primary one
@@ -104,11 +113,23 @@ module nds_controls (
 		on_y = turn[0] ? a : turn[1] ? -a : d;
 	endfunction
 	wire signed [12:0] rx = push(stick[7:0]), ry = push(stick[15:8]);
-	wire signed [12:0] sx = (set_center ? 13'sd0 : on_x(rx, ry)) + (extra[0] ? 13'sd32 : 13'sd0) - (extra[1] ? 13'sd32 : 13'sd0);
-	wire signed [12:0] sy = (set_center ? 13'sd0 : on_y(rx, ry)) + (extra[2] ? 13'sd32 : 13'sd0) - (extra[3] ? 13'sd32 : 13'sd0);
+	wire signed [12:0] gx = alt ? 13'sd0 : on_x(gyro_x, gyro_y), gy = alt ? 13'sd0 : on_y(gyro_x, gyro_y);
+	wire               gyro_on = gx > 13'sd7 || gx < -13'sd7 || gy > 13'sd7 || gy < -13'sd7;  // not just an unsteady hand
+	wire signed [12:0] sx = gx + (set_center ? 13'sd0 : on_x(rx, ry)) + (extra[0] ? 13'sd32 : 13'sd0) - (extra[1] ? 13'sd32 : 13'sd0);
+	wire signed [12:0] sy = gy + (set_center ? 13'sd0 : on_y(rx, ry)) + (extra[2] ? 13'sd32 : 13'sd0) - (extra[3] ? 13'sd32 : 13'sd0);
 	wire signed [12:0] ma = {{1{mouse[4]}}, mouse[15:8], 4'd0};
 	wire signed [12:0] md = -$signed({{1{mouse[5]}}, mouse[23:16], 4'd0});
 	wire signed [12:0] mx = on_x(ma, md), my = on_y(ma, md);
+	// The finger's place. The pad is also a mouse; what it says as one is left out, for a moment after the finger is gone too.
+	logic        pad_q;
+	logic [ 2:0] pad_hold;
+	logic [11:0] pad_px, pad_py;
+	wire  [11:0] pad_v = turn == 2'd0 ? pad_y : pad_x;
+	wire  [13:0] pad_v3 = {2'd0, pad_v} + {1'b0, pad_v, 1'b0};
+	always_ff @(posedge clk) begin
+		pad_px <= turn[0] ? ~pad_y : turn[1] ? pad_y : pad_x;
+		pad_py <= turn[1] ? MAX_Y - pad_v3[13:2] : pad_v3[13:2];
+	end
 	// Return to Center: a pushed stick is worth 115, and at 100 % that is the edge of the screen
 	logic signed [ 6:0] kx, ky;
 	always_comb
@@ -141,7 +162,7 @@ module nds_controls (
 	assign cur_x  = px[11:4];
 	assign cur_y  = py[11:4];
 	assign cur_on = seen && (show != 8'd0 || (locked && touch));
-	assign pen    = locked ? !touch : seen && (touch || m_btn || extra[4]);
+	assign pen    = locked ? !touch : seen && (touch || m_btn || extra[4] || pad_down || (pad_on && set_pad[1] && pad_hold == 3'd7));
 	always_ff @(posedge clk) begin
 		taken  <= btn & (taken | extra);
 		kept   <= btn & ~taken & (kept | {12{!alt}});
@@ -178,18 +199,29 @@ module nds_controls (
 				px <= place(cx, {8'd128, 4'd0}, MAX_X);
 				py <= place(cy, {8'd96, 4'd0}, MAX_Y);
 			end
-			if (!locked && (sx != 13'sd0 || sy != 13'sd0 || push_on || joy[12] || m_btn || alt)) show <= 8'd180;
+			if (pad_hold != 3'd0) pad_hold <= pad_hold - 3'd1;
+			if (!locked && (sx != gx || sy != gy || gyro_on || push_on || joy[12] || m_btn || alt)) show <= 8'd180;
 		end else if (m_t != mouse[24]) begin
 			m_t   <= mouse[24];
 			m_btn <= |mouse[1:0];  // a PlayStation touchpad clicks with the right button
-			px    <= move(px, mx, MAX_X);
-			py    <= move(py, my, MAX_Y);
+			if (pad_hold == 3'd0) begin
+				px <= move(px, mx, MAX_X);
+				py <= move(py, my, MAX_Y);
+			end
+			if (!locked) show <= 8'd180;
+		end
+		pad_q <= pad_on;
+		if (pad_q) begin
+			pad_hold <= 3'd7;
+			px       <= pad_px;
+			py       <= pad_py;
 			if (!locked) show <= 8'd180;
 		end
 		// Show the lock briefly. Aiming still moves the pen without bringing the cursor back.
 		if (lock_press) show <= locked ? 8'd180 : 8'd60;
 		if (rst) begin
 			{flip_mode, flip_scr, m_btn} <= 3'd0;
+			pad_hold                     <= 3'd0;
 			held                         <= 5'd0;
 			up_swap                      <= swap ? UP : 3'd0;
 			up_mode                      <= mode ? UP : 3'd0;

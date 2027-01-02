@@ -18,8 +18,8 @@
 // when asked for; fw_req holds busy until fw_ack.
 //
 // Touchscreen: a byte with bit 7 set converts channel bits 6:4 (bit 3: 8-bit mode); the next two bytes
-// return the 12-bit result (bits 11:5, then 4:0 << 3). Channel 1 is Y, 5 X, 6 the microphone (800h,
-// silence, or noise while `blow`), others FFFh. Pen up reads X 0 and Y FFFh. Pen down gives ((t * k) >> 8) + o, clamped to 0..4095,
+// return the 12-bit result (bits 11:5, then 4:0 << 3). Channel 1 is Y, 5 X, 6 the microphone (mic,
+// or noise while `blow`), others FFFh. Pen up reads X 0 and Y FFFh. Pen down gives ((t * k) >> 8) + o, clamped to 0..4095,
 // for the pixel t and the axis's calibration k and o, which the boot program makes the inverse of the
 // firmware's own calibration points, so games get the cursor's pixel.
 module nds_spi (
@@ -44,6 +44,8 @@ module nds_spi (
 	output wire  [ 7:0] fw_wd,
 	output wire  [ 3:0] fw_be,
 	input  logic        blow,     // somebody blows into the microphone
+	input  logic [11:0] mic,      // what it hears; 800h is silence
+	output logic        mic_use,  // one clock: a sample was taken
 	input  logic        pen,
 	input  logic [ 7:0] tx,       // pen pixel x
 	input  logic [ 7:0] ty,
@@ -135,6 +137,7 @@ module nds_spi (
 	// ---- touchscreen
 	logic [ 1:0] t_pos;  // byte after the control byte (saturates)
 	logic [ 3:0] t_ctl;  // channel, 8-bit mode
+	logic [11:0] t_mic;  // the microphone when it was asked for; the answer is read in two halves
 	logic [15:0] noise = 16'd1;
 	always_ff @(posedge clk) noise <= {noise[14:0], noise[15] ^ noise[13] ^ noise[12] ^ noise[10]};
 	// The conversion: t * k is summed a bit of t a clock, LSB first and halving, which gives (t * k) >> 8
@@ -185,7 +188,7 @@ module nds_spi (
 		case (t_ctl[3:1])
 			3'd1:    t_res = pen ? t_raw : 12'hFFF;
 			3'd5:    t_res = pen ? t_raw : 12'h000;
-			3'd6:    t_res = blow ? noise[11:0] : 12'h800;
+			3'd6:    t_res = t_mic;
 			default: t_res = 12'hFFF;
 		endcase
 		if (t_ctl[0]) t_res[3:0] = 4'h0;
@@ -204,6 +207,7 @@ module nds_spi (
 			tmr      <= '0;
 			sd       <= '0;
 			irq      <= 1'b0;
+			mic_use  <= 1'b0;
 			pwr_off  <= 1'b0;
 			io_rdata <= '0;
 			f_wel    <= 1'b0;
@@ -224,6 +228,7 @@ module nds_spi (
 			t_ctl    <= '0;
 		end else begin
 			irq      <= 1'b0;
+			mic_use  <= 1'b0;
 			pwr_off  <= 1'b0;
 			io_rdata <= {8'd0, en && !busy ? sd : 8'd0, en, ie, 2'd0, hold, m16, dev, busy, 5'd0, baud};
 
@@ -278,6 +283,10 @@ module nds_spi (
 				if (v[7]) begin
 					t_pos <= 2'd1;
 					t_ctl <= v[6:3];
+					if (v[6:4] == 3'd6) begin
+						t_mic   <= blow ? noise[11:0] : mic;
+						mic_use <= 1'b1;
+					end
 				end else if (t_pos != 2'd3) t_pos <= t_pos + 2'd1;
 			end
 

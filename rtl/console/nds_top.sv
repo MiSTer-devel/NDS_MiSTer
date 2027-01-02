@@ -74,6 +74,8 @@ module nds_top #(
 	// Controls
 	input  logic        lid,        // 1: closed
 	input  logic        blow,       // 1: blowing into the microphone
+	input  logic [11:0] mic,        // what it hears otherwise; 800h is silence
+	output logic        mic_use,    // one clock: the game took a sample
 	input  logic [11:0] keys,       // 1: pressed; bit 0 up: A B Select Start Right Left Up Down R L X Y
 	input  logic        pen,        // 1: touching
 	input  logic [ 7:0] pen_x,      // 0-255
@@ -217,6 +219,8 @@ module nds_top #(
 	output logic [15:0] aud_r,
 	input  logic        rs_pend,    // switched off, a restart follows: start no save state
 	output logic        ss_busy,    // the save state program's mode
+	input  logic        ch_on,      // (clk) cheats: a list is there (sw/cheats)
+	output logic        ch_busy,    // the ARM7 works through it, or is about to
 	output logic        pwr_off,    // one clock: the game switched the console off
 	output logic        gba_start,  // one clock: the DS's menu starts the GBA game (HALTCNT 40h), which we can't
 	output logic        no_key,     // one clock: the start-up program could not decrypt the game (0xF04 bit 10)
@@ -416,7 +420,7 @@ module nds_top #(
 		.cpu_rst7(cpu_rst7_q),
 		.run     ({!(dma_busy[1] || dm_wr7) || lk7, !asleep}),
 		.irq     ({irq7, irq9}),
-		.fiq     ({ss_trap, ss_trap}),
+		.fiq     ({ss_trap || ss_ctrap, ss_trap}),
 		.wake7,
 		.wramcnt,
 		.vram_chg(vramcnt_chg),
@@ -539,6 +543,7 @@ module nds_top #(
 	logic       io_cart_hit;
 	logic [2:0] io_cart_reg;
 	assign ss_busy = ss_mode;
+	assign ch_busy = ss_ctrap;
 	assign ss_took = ss_lid;
 	nds_ss u_ss (
 		.st     (!post9 || bootctl[0] || cart_k1),
@@ -568,6 +573,7 @@ module nds_top #(
 		.lid    (ss_lid),
 		.trap   (ss_trap),
 		.ctrap  (ss_ctrap),
+		.ch_on,
 		.mode   (ss_mode),
 		.page   (ss_page),
 		.gxpage (ss_gxpage),
@@ -1363,6 +1369,8 @@ module nds_top #(
 		.fw_wd   (sr_wd),
 		.fw_be   (sr_be),
 		.blow,
+		.mic,
+		.mic_use,
 		.pen,
 		.tx      (pen_x),
 		.ty      (pen_y),

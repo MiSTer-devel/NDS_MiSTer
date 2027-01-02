@@ -283,6 +283,8 @@ module gpu2d
 		.a_q     (pal_cq),
 		.b_addr  (bpal_ra),
 		.b_astall(bg_astall[0]),
+		.b_we    (4'd0),
+		.b_d     (32'd0),
 		.b_q     (bpal_q)
 	);
 	gpu2d_ram_be_as #(
@@ -471,6 +473,7 @@ module gpu2d
 	// dropped.
 	logic [4:0] b_req;
 	blk_t [4:0] b_blk;
+	logic       b_rows;
 
 	logic b_pf_ack, b_pp_ack, o_pf_ack;
 	logic [2:0] o_req;
@@ -592,7 +595,7 @@ module gpu2d
 		if (!out_v && !qfull) begin
 			out_r   <= mn_v ? 3'd0 : pick;
 			out_blk <= mn_v ? mn_blk : rblk[pick];
-			mn_v    <= !rst && !mn_v && elig[0] && pick == 3'd0;
+			mn_v    <= !rst && !mn_v && elig[0] && pick == 3'd0 && !b_rows;
 			mn_blk  <= rblk[0] ^ blk_t'(1);
 		end
 	always_ff @(posedge clk) begin
@@ -680,6 +683,7 @@ module gpu2d
 		.vram_wr_e,
 		.vw_blk,
 		.fill_req  (b_req),
+		.map_rows  (b_rows),
 		.fill_blk  (b_blk),
 		.pf_ack    (b_pf_ack),
 		.pp_ack    (b_pp_ack),

@@ -88,7 +88,7 @@ module nds_fabric #(
 	// External SRAM (nds_fr_arb): shared WRAM, ARM7 WRAM, BIOS7, BIOS9, boot ROM. Request held until done.
 	input  logic        ss_mode,
 	input  logic        ss_win,  // the save state program's window takes writes
-	input  logic        ch_win,  // not used here
+	input  logic        ch_win,  // the cheat program's does
 	output logic        fx_req,
 	output logic        fx_we,
 	output logic [19:2] fx_addr,
@@ -297,7 +297,7 @@ module nds_fabric #(
 	logic        sq_on;
 	wire         fr_own;
 	assign fx_req   = sq_on || fr_own;
-	wire  ch_a = 1'b0;
+	wire  ch_a = cpu && addr[14:13] == 2'b01;  // the ARM7's 0x0000A000, 4 KiB
 	wire  bt_w = ch_a ? ch_win : ss_win && addr[14];
 	tgt_t tgt_q;
 	assign fx_we    = sq_on || we && tgt_q != T_BIOS7 && tgt_q != T_BIOS9 && (tgt_q != T_BOOT || bt_w);
@@ -309,7 +309,7 @@ module nds_fabric #(
 	wire [17:2] fx_ds = tgt_q == T_IO ? {4'b1000, cpu, addr[12:2]} :
 					  tgt_q == T_WRAM7 ? {cpu ? 2'b00 : addr[17:16], addr[15:2]} : tgt_q == T_SWRAM ? {3'b010, sw_a} :
 					  tgt_q == T_BIOS9 ? {6'b011100, addr[11:2]} :
-					  tgt_q == T_BOOT ? (ch_a ? {4'b1010, addr[13:2]} : addr[14] ? {4'b1001, addr[13:2]} : {5'b01111, addr[12:2]}) : {4'b0110, addr[13:2]};
+					  tgt_q == T_BOOT ? (ch_a ? {6'b011101, addr[11:2]} : addr[14] ? {4'b1001, addr[13:2]} : {5'b01111, addr[12:2]}) : {4'b0110, addr[13:2]};
 	assign fx_addr  = sq_on ? {6'b001000, sq_q[47:36]} : tgt_q == T_XRAM ? {1'b1, |addr[19:18], addr[17:2]} :
 					  {tgt_q == T_WRAM7 && !cpu ? addr[19:18] : 2'b00, fx_ds};
 	assign fx_be    = sq_on ? sq_q[35:32] : be;
